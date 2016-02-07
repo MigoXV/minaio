@@ -1,5 +1,5 @@
 /*
- * Mini Copy (C) 2015 Minio, Inc.
+ * Minio Cloud Storage, (C) 2015 Minio, Inc.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -27,7 +27,7 @@ import (
 type logLevel int
 
 const (
-	levelUnknown logLevel = iota
+	levelPrint logLevel = iota + 1
 	levelDebug
 	levelInfo
 	levelError
@@ -64,6 +64,13 @@ var (
 	Debugln = func(a ...interface{}) { privatePrintln(levelDebug, a...) }
 	// Debugf prints a debug message with formatting
 	Debugf = func(f string, a ...interface{}) { privatePrintf(levelDebug, f, a...) }
+
+	// Print prints a debug message
+	Print = func(a ...interface{}) { privatePrint(levelPrint, a...) }
+	// Println prints a debug message with a new line
+	Println = func(a ...interface{}) { privatePrintln(levelPrint, a...) }
+	// Printf prints a debug message with formatting
+	Printf = func(f string, a ...interface{}) { privatePrintf(levelPrint, f, a...) }
 )
 
 var (
@@ -121,7 +128,7 @@ var (
 			mutex.Unlock()
 			os.Exit(1)
 		default:
-			fmt.Print(a...)
+			fmt.Println(a...)
 		}
 	}
 

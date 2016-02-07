@@ -1,5 +1,5 @@
 /*
- * Minimalist Object Storage, (C) 2015 Minio, Inc.
+ * Minio Cloud Storage, (C) 2015 Minio, Inc.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -19,88 +19,56 @@ package main
 import (
 	"fmt"
 	"os"
-	"os/user"
 	"runtime"
 	"strconv"
-	"time"
 
 	"github.com/dustin/go-humanize"
 	"github.com/minio/cli"
-	"github.com/minio/minio/pkg/iodine"
-	"github.com/minio/minio/pkg/server/httpserver"
+	"github.com/minio/minio-xl/pkg/probe"
 )
 
-var globalDebugFlag = false
+// Help template for minio.
+var minioHelpTemplate = `NAME:
+  {{.Name}} - {{.Usage}}
 
-var flags = []cli.Flag{
-	cli.StringFlag{
-		Name:  "address",
-		Value: ":9000",
-		Usage: "ADDRESS:PORT for object storage access",
-	},
-	cli.StringFlag{
-		Name:  "address-mgmt",
-		Hide:  true,
-		Value: ":9001",
-		Usage: "ADDRESS:PORT for management console access",
-	},
-	cli.IntFlag{
-		Name:  "ratelimit",
-		Value: 16,
-		Usage: "Limit for total concurrent requests: [DEFAULT: 16]",
-	},
-	cli.StringFlag{
-		Name:  "cert",
-		Usage: "Provide your domain certificate",
-	},
-	cli.StringFlag{
-		Name:  "key",
-		Usage: "Provide your domain private key",
-	},
-	cli.BoolFlag{
-		Name:  "debug",
-		Usage: "print debug information",
-	},
-}
+DESCRIPTION:
+  {{.Description}}
+
+USAGE:
+  minio {{if .Flags}}[flags] {{end}}command{{if .Flags}}{{end}} [arguments...]
+
+COMMANDS:
+  {{range .Commands}}{{join .Names ", "}}{{ "\t" }}{{.Usage}}
+  {{end}}{{if .Flags}}
+FLAGS:
+  {{range .Flags}}{{.}}
+  {{end}}{{end}}
+VERSION:
+  ` + minioVersion +
+	`{{ "\n"}}{{range $key, $value := ExtraInfo}}
+{{$key}}:
+  {{$value}}
+{{end}}`
 
 func init() {
-	// Check for the environment early on and gracefuly report.
-	_, err := user.Current()
-	if err != nil {
-		Fatalf("Unable to obtain user's home directory. \nError: %s\n", err)
+	// Check if minio was compiled using a supported version of Golang.
+	checkGolangRuntimeVersion()
+
+	if os.Getenv("DOCKERIMAGE") == "1" {
+		// the further checks are ignored for docker image
+		return
 	}
+
+	if os.Geteuid() == 0 {
+		Fatalln("Please run ‘minio’ as a non-root user.")
+	}
+
 }
 
-func getAPIServerConfig(c *cli.Context) httpserver.Config {
-	certFile := c.GlobalString("cert")
-	keyFile := c.GlobalString("key")
-	if (certFile != "" && keyFile == "") || (certFile == "" && keyFile != "") {
-		Fatalln("Both certificate and key are required to enable https.")
-	}
-	tls := (certFile != "" && keyFile != "")
-	return httpserver.Config{
-		Address:   c.GlobalString("address"),
-		TLS:       tls,
-		CertFile:  certFile,
-		KeyFile:   keyFile,
-		RateLimit: c.GlobalInt("ratelimit"),
-	}
+func migrate() {
+	// Migrate config file
+	migrateConfig()
 }
-
-/*
-func getWebServerConfigFunc(c *cli.Context) server.StartServerFunc {
-	config := httpserver.Config{
-		Address:  c.GlobalString("address-mgmt"),
-		TLS:      false,
-		CertFile: "",
-		KeyFile:  "",
-	}
-	webDrivers := server.WebFactory{
-		Config: config,
-	}
-	return webDrivers.GetStartServerFunc()
-}
-*/
 
 // Tries to get os/arch/platform specific information
 // Returns a map of current os/arch/platform/memstats
@@ -128,48 +96,85 @@ func getSystemData() map[string]string {
 	}
 }
 
-func main() {
-	// set up iodine
-	iodine.SetGlobalState("minio.version", Version)
-	iodine.SetGlobalState("minio.starttime", time.Now().Format(time.RFC3339))
+func findClosestCommands(command string) []string {
+	var closestCommands []string
+	for _, value := range commandsTree.PrefixMatch(command) {
+		closestCommands = append(closestCommands, value.(string))
+	}
+	return closestCommands
+}
 
-	// set up go max processes
-	runtime.GOMAXPROCS(runtime.NumCPU())
+func registerApp() *cli.App {
+	// register all commands
+	registerCommand(serverCmd)
+	registerCommand(configCmd)
+	registerCommand(versionCmd)
+	registerCommand(updateCmd)
+
+	// register all flags
+	registerFlag(configFolderFlag)
+	registerFlag(addressFlag)
+	registerFlag(accessLogFlag)
+	registerFlag(certFlag)
+	registerFlag(keyFlag)
 
 	// set up app
 	app := cli.NewApp()
-	app.Name = "minio"
-	app.Version = Version
-	app.Compiled = getVersion()
+	app.Name = "Minio"
 	app.Author = "Minio.io"
-	app.Usage = "Minimalist Object Storage"
+	app.Usage = "Cloud Storage Server for Micro Services."
+	app.Description = `Micro services environment provisions one Minio server per application instance. Scalability is achieved through large number of smaller personalized instances. This version of the Minio binary is built using Filesystem storage backend for magnetic and solid state disks.`
 	app.Flags = flags
 	app.Commands = commands
-	app.Before = func(c *cli.Context) error {
-		if c.GlobalBool("debug") {
-			app.ExtraInfo = getSystemData()
+	app.CustomAppHelpTemplate = minioHelpTemplate
+	app.CommandNotFound = func(ctx *cli.Context, command string) {
+		msg := fmt.Sprintf("‘%s’ is not a minio sub-command. See ‘minio help’.", command)
+		closestCommands := findClosestCommands(command)
+		if len(closestCommands) > 0 {
+			msg += fmt.Sprintf("\n\nDid you mean one of these?\n")
+			for _, cmd := range closestCommands {
+				msg += fmt.Sprintf("        ‘%s’\n", cmd)
+			}
 		}
+		Fatalln(msg)
+	}
+	return app
+}
+
+func checkMainSyntax(c *cli.Context) {
+	configPath, err := getConfigPath()
+	if err != nil {
+		Fatalf("Unable to obtain user's home directory. \nError: %s\n", err)
+	}
+	if configPath == "" {
+		Fatalf("Config folder cannot be empty, please specify --config-folder <foldername>.")
+	}
+}
+
+func main() {
+	probe.Init() // Set project's root source path.
+	probe.SetAppInfo("Release-Tag", minioReleaseTag)
+	probe.SetAppInfo("Commit-ID", minioShortCommitID)
+	if os.Getenv("DOCKERIMAGE") == "1" {
+		probe.SetAppInfo("Docker-Image", "true")
+	}
+
+	app := registerApp()
+	app.Before = func(c *cli.Context) error {
+		// Sets new config folder.
+		setGlobalConfigPath(c.GlobalString("config-folder"))
+
+		// Valid input arguments to main.
+		checkMainSyntax(c)
+
+		// Migrate any old version of config / state files to newer format.
+		migrate()
+
 		return nil
 	}
-	app.CustomAppHelpTemplate = `NAME:
-  {{.Name}} - {{.Usage}}
+	app.ExtraInfo = func() map[string]string {
+		return getSystemData()
+	}
 
-USAGE:
-  {{.Name}} {{if .Flags}}[global flags] {{end}}command{{if .Flags}} [command flags]{{end}} [arguments...]
-
-COMMANDS:
-  {{range .Commands}}{{join .Names ", "}}{{ "\t" }}{{.Usage}}
-  {{end}}{{if .Flags}}
-GLOBAL FLAGS:
-  {{range .Flags}}{{.}}
-  {{end}}{{end}}
-VERSION:
-  {{if .Compiled}}
-  {{.Compiled}}{{end}}
-  {{range $key, $value := .ExtraInfo}}
-{{$key}}:
-  {{$value}}
-{{end}}
-`
 	app.RunAndExitOnError()
 }

@@ -1,4 +1,3 @@
-/build-constants.go
 **/*.swp
 cover.out
 *~
@@ -10,3 +9,5 @@ site/
 /.idea/
 /Minio.iml
 **/access.log
+ui-assets.go
+ui-assets.asc
