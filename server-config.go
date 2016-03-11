@@ -24,9 +24,10 @@ import (
 	"path/filepath"
 
 	"github.com/fatih/color"
-	"github.com/minio/minio-xl/pkg/probe"
-	"github.com/minio/minio-xl/pkg/quick"
-	"github.com/minio/minio/pkg/user"
+	"github.com/minio/go-homedir"
+	"github.com/minio/mc/pkg/console"
+	"github.com/minio/minio/pkg/probe"
+	"github.com/minio/minio/pkg/quick"
 )
 
 // configV1
@@ -133,7 +134,7 @@ func getConfigPath() (string, *probe.Error) {
 	if customConfigPath != "" {
 		return customConfigPath, nil
 	}
-	homeDir, e := user.HomeDir()
+	homeDir, e := homedir.Dir()
 	if e != nil {
 		return "", probe.NewError(e)
 	}
@@ -153,8 +154,8 @@ func createConfigPath() *probe.Error {
 	if err != nil {
 		return err.Trace()
 	}
-	if err := os.MkdirAll(configPath, 0700); err != nil {
-		return probe.NewError(err)
+	if e := os.MkdirAll(configPath, 0700); e != nil {
+		return probe.NewError(e)
 	}
 	return nil
 }
@@ -265,7 +266,7 @@ func migrateV1ToV2() {
 	err = saveConfig(cv2)
 	fatalIf(err.Trace(), "Unable to save config version ‘2’.", nil)
 
-	Println("Migration from version ‘1’ to ‘2’ completed successfully.")
+	console.Println("Migration from version ‘1’ to ‘2’ completed successfully.")
 
 	/// Purge old fsUsers.json file
 	configPath, err := getConfigPath()

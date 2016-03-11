@@ -22,24 +22,62 @@ import (
 	"sync"
 	"time"
 
-	"github.com/minio/minio-xl/pkg/probe"
+	"github.com/minio/minio/pkg/probe"
 )
+
+// ListObjectParams - list object params used for list object map
+type ListObjectParams struct {
+	bucket    string
+	delimiter string
+	marker    string
+	prefix    string
+}
 
 // Filesystem - local variables
 type Filesystem struct {
-	path             string
-	minFreeDisk      int64
-	rwLock           *sync.RWMutex
-	multiparts       *Multiparts
-	buckets          *Buckets
-	listServiceReqCh chan<- listServiceReq
-	timeoutReqCh     chan<- uint32
+	path               string
+	minFreeDisk        int64
+	rwLock             *sync.RWMutex
+	multiparts         *Multiparts
+	listObjectMap      map[ListObjectParams][]ObjectInfoChannel
+	listObjectMapMutex *sync.Mutex
 }
 
-// Buckets holds acl information
-type Buckets struct {
-	Version  string `json:"version"`
-	Metadata map[string]*BucketMetadata
+func (fs *Filesystem) pushListObjectCh(params ListObjectParams, ch ObjectInfoChannel) {
+	fs.listObjectMapMutex.Lock()
+	defer fs.listObjectMapMutex.Unlock()
+
+	channels := []ObjectInfoChannel{ch}
+	if _, ok := fs.listObjectMap[params]; ok {
+		channels = append(fs.listObjectMap[params], ch)
+	}
+
+	fs.listObjectMap[params] = channels
+}
+
+func (fs *Filesystem) popListObjectCh(params ListObjectParams) *ObjectInfoChannel {
+	fs.listObjectMapMutex.Lock()
+	defer fs.listObjectMapMutex.Unlock()
+
+	if channels, ok := fs.listObjectMap[params]; ok {
+		for i, channel := range channels {
+			if !channel.IsTimedOut() {
+				chs := channels[i+1:]
+				if len(chs) > 0 {
+					fs.listObjectMap[params] = chs
+				} else {
+					delete(fs.listObjectMap, params)
+				}
+
+				return &channel
+			}
+		}
+
+		// As all channels are timed out, delete the map entry
+		delete(fs.listObjectMap, params)
+	}
+
+	return nil
 }
 
 // MultipartSession holds active session information
@@ -59,7 +97,6 @@ type Multiparts struct {
 
 // New instantiate a new donut
 func New(rootPath string, minFreeDisk int64) (Filesystem, *probe.Error) {
-	setFSBucketsMetadataPath(filepath.Join(rootPath, "$buckets.json"))
 	setFSMultipartsMetadataPath(filepath.Join(rootPath, "$multiparts-session.json"))
 
 	var err *probe.Error
@@ -72,7 +109,7 @@ func New(rootPath string, minFreeDisk int64) (Filesystem, *probe.Error) {
 				Version:       "1",
 				ActiveSession: make(map[string]*MultipartSession),
 			}
-			if err := saveMultipartsSession(*multiparts); err != nil {
+			if err = saveMultipartsSession(*multiparts); err != nil {
 				return Filesystem{}, err.Trace()
 			}
 		} else {
@@ -80,36 +117,20 @@ func New(rootPath string, minFreeDisk int64) (Filesystem, *probe.Error) {
 		}
 	}
 
-	var buckets *Buckets
-	buckets, err = loadBucketsMetadata()
-	if err != nil {
-		if os.IsNotExist(err.ToGoError()) {
-			buckets = &Buckets{
-				Version:  "1",
-				Metadata: make(map[string]*BucketMetadata),
-			}
-			if err := saveBucketsMetadata(*buckets); err != nil {
-				return Filesystem{}, err.Trace()
-			}
-		} else {
-			return Filesystem{}, err.Trace()
-		}
-	}
 	fs := Filesystem{
 		rwLock: &sync.RWMutex{},
 	}
 	fs.path = rootPath
 	fs.multiparts = multiparts
-	fs.buckets = buckets
+
 	/// Defaults
 
 	// minium free disk required for i/o operations to succeed.
 	fs.minFreeDisk = minFreeDisk
 
-	// Start list goroutine.
-	if err = fs.listObjectsService(); err != nil {
-		return Filesystem{}, err.Trace(rootPath)
-	}
+	fs.listObjectMap = make(map[ListObjectParams][]ObjectInfoChannel)
+	fs.listObjectMapMutex = &sync.Mutex{}
+
 	// Return here.
 	return fs, nil
 }

@@ -19,6 +19,7 @@ package main
 import (
 	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -29,8 +30,9 @@ import (
 
 	"github.com/fatih/color"
 	"github.com/minio/cli"
-	"github.com/minio/minio-xl/pkg/minhttp"
-	"github.com/minio/minio-xl/pkg/probe"
+	"github.com/minio/mc/pkg/console"
+	"github.com/minio/minio/pkg/minhttp"
+	"github.com/minio/minio/pkg/probe"
 )
 
 var serverCmd = cli.Command{
@@ -52,6 +54,10 @@ USAGE:
 OPTIONS:
   {{range .Flags}}{{.}}
   {{end}}
+
+ENVIRONMENT VARIABLES:
+  MINIO_ACCESS_KEY, MINIO_SECRET_KEY: Access and secret key to use.
+
 EXAMPLES:
   1. Start minio server on Linux.
       $ minio {{.Name}} /home/shared
@@ -77,6 +83,7 @@ type cloudServerConfig struct {
 	// Credentials.
 	AccessKeyID     string // Access key id.
 	SecretAccessKey string // Secret access key.
+	Region          string // Region string.
 
 	/// FS options
 	Path        string // Path to export for cloud storage
@@ -89,45 +96,12 @@ type cloudServerConfig struct {
 	KeyFile  string // Domain key
 }
 
-func configureWebServer(conf cloudServerConfig) (*http.Server, *probe.Error) {
-	// Split the api address into host and port.
-	host, port, e := net.SplitHostPort(conf.Address)
-	if e != nil {
-		return nil, probe.NewError(e)
-	}
-	webPort, e := strconv.Atoi(port)
-	if e != nil {
-		return nil, probe.NewError(e)
-	}
-	// Always choose the next port, based on the API address port.
-	webPort = webPort + 1
-	webAddress := net.JoinHostPort(host, strconv.Itoa(webPort))
-
-	// Minio server config
-	webServer := &http.Server{
-		Addr:           webAddress,
-		Handler:        getWebAPIHandler(getNewWebAPI(conf)),
-		MaxHeaderBytes: 1 << 20,
-	}
-
-	if conf.TLS {
-		var err error
-		webServer.TLSConfig = &tls.Config{}
-		webServer.TLSConfig.Certificates = make([]tls.Certificate, 1)
-		webServer.TLSConfig.Certificates[0], err = tls.LoadX509KeyPair(conf.CertFile, conf.KeyFile)
-		if err != nil {
-			return nil, probe.NewError(err)
-		}
-	}
-	return webServer, nil
-}
-
-// configureAPIServer configure a new server instance
-func configureAPIServer(conf cloudServerConfig) (*http.Server, *probe.Error) {
+// configureServer configure a new server instance
+func configureServer(conf cloudServerConfig) (*http.Server, *probe.Error) {
 	// Minio server config
 	apiServer := &http.Server{
 		Addr:           conf.Address,
-		Handler:        getCloudStorageAPIHandler(getNewCloudStorageAPI(conf)),
+		Handler:        serverHandler(conf),
 		MaxHeaderBytes: 1 << 20,
 	}
 
@@ -166,9 +140,9 @@ func printServerMsg(serverConf *http.Server) {
 	}
 	for _, host := range hosts {
 		if serverConf.TLSConfig != nil {
-			Printf("    https://%s:%s\n", host, port)
+			console.Printf("    https://%s:%s\n", host, port)
 		} else {
-			Printf("    http://%s:%s\n", host, port)
+			console.Printf("    http://%s:%s\n", host, port)
 		}
 	}
 }
@@ -212,6 +186,9 @@ func setLogger(conf *configV2) *probe.Error {
 // Generates config if it doesn't exist, otherwise returns back the saved ones.
 func getConfig() (*configV2, *probe.Error) {
 	if err := createConfigPath(); err != nil {
+		return nil, err.Trace()
+	}
+	if err := createBucketsConfigPath(); err != nil {
 		return nil, err.Trace()
 	}
 	config, err := loadConfigV2()
@@ -260,8 +237,8 @@ func initServer() (*configV2, *probe.Error) {
 		return nil, err.Trace()
 	}
 	if conf != nil {
-		Println()
-		Println(accessKeys{conf})
+		console.Println()
+		console.Println(accessKeys{conf})
 	}
 	return conf, nil
 }
@@ -279,8 +256,63 @@ func checkServerSyntax(c *cli.Context) {
 	}
 }
 
+// extract port number from address.
+// address should be of the form host:port
+func getPort(address string) int {
+	_, portStr, e := net.SplitHostPort(address)
+	fatalIf(probe.NewError(e), "Unable to split host port.", nil)
+	portInt, e := strconv.Atoi(portStr)
+	fatalIf(probe.NewError(e), "Invalid port number.", nil)
+	return portInt
+}
+
+// Make sure that none of the other processes are listening on the
+// specified port on any of the interfaces.
+//
+// On linux if a process is listening on 127.0.0.1:9000 then Listen()
+// on ":9000" fails with the error "port already in use".
+// However on Mac OSX Listen() on ":9000" falls back to the IPv6 address.
+// This causes confusion on Mac OSX that minio server is not reachable
+// on 127.0.0.1 even though minio server is running. So before we start
+// the minio server we make sure that the port is free on all the IPs.
+func checkPortAvailability(port int) {
+	ifcs, e := net.Interfaces()
+	if e != nil {
+		fatalIf(probe.NewError(e), "Unable to list interfaces.", nil)
+	}
+	for _, ifc := range ifcs {
+		addrs, e := ifc.Addrs()
+		if e != nil {
+			fatalIf(probe.NewError(e), fmt.Sprintf("Unable to list addresses on interface %s.", ifc.Name), nil)
+		}
+		for _, addr := range addrs {
+			ipnet, ok := addr.(*net.IPNet)
+			if !ok {
+				errorIf(probe.NewError(errors.New("")), "Interface type assertion to (*net.IPNet) failed.", nil)
+				continue
+			}
+			ip := ipnet.IP
+			network := "tcp4"
+			if ip.To4() == nil {
+				network = "tcp6"
+			}
+			tcpAddr := net.TCPAddr{IP: ip, Port: port, Zone: ifc.Name}
+			l, e := net.ListenTCP(network, &tcpAddr)
+			if e != nil {
+				fatalIf(probe.NewError(e), fmt.Sprintf("Unable to listen on IP %s, port %.d", tcpAddr.IP, tcpAddr.Port), nil)
+			}
+			e = l.Close()
+			if e != nil {
+				fatalIf(probe.NewError(e), fmt.Sprintf("Unable to close listener on IP %s, port %.d", tcpAddr.IP, tcpAddr.Port), nil)
+			}
+		}
+	}
+}
+
 func serverMain(c *cli.Context) {
 	checkServerSyntax(c)
+	address := c.GlobalString("address")
+	checkPortAvailability(getPort(address))
 
 	conf, err := initServer()
 	fatalIf(err.Trace(), "Failed to read config for minio.", nil)
@@ -291,6 +323,23 @@ func serverMain(c *cli.Context) {
 		fatalIf(probe.NewError(errInvalidArgument), "Both certificate and key are required to enable https.", nil)
 	}
 
+	accessKey := os.Getenv("MINIO_ACCESS_KEY")
+	secretKey := os.Getenv("MINIO_SECRET_KEY")
+	if accessKey != "" && secretKey != "" {
+		if !isValidAccessKey(accessKey) {
+			fatalIf(probe.NewError(errInvalidArgument), "Access key does not have required length", nil)
+		}
+		if !isValidSecretKey(secretKey) {
+			fatalIf(probe.NewError(errInvalidArgument), "Secret key does not have required length", nil)
+		}
+
+		conf.Credentials.AccessKeyID = accessKey
+		conf.Credentials.SecretAccessKey = secretKey
+
+		err = saveConfig(conf)
+		fatalIf(err.Trace(), "Unable to save credentials to config.", nil)
+	}
+
 	minFreeDisk, err := parsePercentToInt(c.String("min-free-disk"), 64)
 	fatalIf(err.Trace(c.String("min-free-disk")), "Invalid minium free disk size "+c.String("min-free-disk")+" passed.", nil)
 
@@ -299,12 +348,17 @@ func serverMain(c *cli.Context) {
 	if _, err := os.Stat(path); err != nil {
 		fatalIf(probe.NewError(err), "Unable to validate the path", nil)
 	}
+	region := conf.Credentials.Region
+	if region == "" {
+		region = "us-east-1"
+	}
 	tls := (certFile != "" && keyFile != "")
 	serverConfig := cloudServerConfig{
-		Address:         c.GlobalString("address"),
+		Address:         address,
 		AccessLog:       c.GlobalBool("enable-accesslog"),
 		AccessKeyID:     conf.Credentials.AccessKeyID,
 		SecretAccessKey: conf.Credentials.SecretAccessKey,
+		Region:          region,
 		Path:            path,
 		MinFreeDisk:     minFreeDisk,
 		TLS:             tls,
@@ -312,31 +366,27 @@ func serverMain(c *cli.Context) {
 		KeyFile:         keyFile,
 	}
 
-	// configure API server.
-	apiServer, err := configureAPIServer(serverConfig)
+	// configure server.
+	apiServer, err := configureServer(serverConfig)
 	errorIf(err.Trace(), "Failed to configure API server.", nil)
 
-	Println("\nMinio Object Storage:")
+	console.Println("\nMinio Object Storage:")
 	printServerMsg(apiServer)
 
-	// configure Web server.
-	webServer, err := configureWebServer(serverConfig)
-	errorIf(err.Trace(), "Failed to configure Web server.", nil)
+	console.Println("\nMinio Browser:")
+	printServerMsg(apiServer)
 
-	Println("\nMinio Browser:")
-	printServerMsg(webServer)
-
-	Println("\nTo configure Minio Client:")
+	console.Println("\nTo configure Minio Client:")
 	if runtime.GOOS == "windows" {
-		Println("    Download \"mc\" from https://dl.minio.io/client/mc/release/" + runtime.GOOS + "-" + runtime.GOARCH + "/mc.exe")
-		Println("    $ mc.exe config host add myminio http://localhost:9000 " + conf.Credentials.AccessKeyID + " " + conf.Credentials.SecretAccessKey)
+		console.Println("    Download \"mc\" from https://dl.minio.io/client/mc/release/" + runtime.GOOS + "-" + runtime.GOARCH + "/mc.exe")
+		console.Println("    $ mc.exe config host add myminio http://localhost:9000 " + conf.Credentials.AccessKeyID + " " + conf.Credentials.SecretAccessKey)
 	} else {
-		Println("    $ wget https://dl.minio.io/client/mc/release/" + runtime.GOOS + "-" + runtime.GOARCH + "/mc")
-		Println("    $ chmod 755 mc")
-		Println("    $ ./mc config host add myminio http://localhost:9000 " + conf.Credentials.AccessKeyID + " " + conf.Credentials.SecretAccessKey)
+		console.Println("    $ wget https://dl.minio.io/client/mc/release/" + runtime.GOOS + "-" + runtime.GOARCH + "/mc")
+		console.Println("    $ chmod 755 mc")
+		console.Println("    $ ./mc config host add myminio http://localhost:9000 " + conf.Credentials.AccessKeyID + " " + conf.Credentials.SecretAccessKey)
 	}
 
 	// Start server.
-	err = minhttp.ListenAndServe(apiServer, webServer)
+	err = minhttp.ListenAndServe(apiServer)
 	errorIf(err.Trace(), "Failed to start the minio server.", nil)
 }

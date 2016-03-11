@@ -22,8 +22,8 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/minio/minio-xl/pkg/probe"
 	"github.com/minio/minio/pkg/disk"
+	"github.com/minio/minio/pkg/probe"
 )
 
 /// Bucket Operations
@@ -36,14 +36,11 @@ func (fs Filesystem) DeleteBucket(bucket string) *probe.Error {
 	}
 	bucket = fs.denormalizeBucket(bucket)
 	bucketDir := filepath.Join(fs.path, bucket)
-	// Check if bucket exists.
-	if _, e := os.Stat(bucketDir); e != nil {
+	if e := os.Remove(bucketDir); e != nil {
+		// Error if there was no bucket in the first place.
 		if os.IsNotExist(e) {
 			return probe.NewError(BucketNotFound{Bucket: bucket})
 		}
-		return probe.NewError(e)
-	}
-	if e := os.Remove(bucketDir); e != nil {
 		// On windows the string is slightly different, handle it here.
 		if strings.Contains(e.Error(), "directory is not empty") {
 			return probe.NewError(BucketNotEmpty{Bucket: bucket})
@@ -55,15 +52,6 @@ func (fs Filesystem) DeleteBucket(bucket string) *probe.Error {
 		}
 		return probe.NewError(e)
 	}
-
-	// Critical region hold write lock.
-	fs.rwLock.Lock()
-	delete(fs.buckets.Metadata, bucket)
-	if err := saveBucketsMetadata(*fs.buckets); err != nil {
-		fs.rwLock.Unlock()
-		return err.Trace(bucket)
-	}
-	fs.rwLock.Unlock()
 	return nil
 }
 
@@ -81,7 +69,7 @@ func (fs Filesystem) ListBuckets() ([]BucketMetadata, *probe.Error) {
 		}
 		// If directories are found with odd names, skip them.
 		dirName := strings.ToLower(file.Name())
-		if file.IsDir() && !IsValidBucketName(dirName) {
+		if !IsValidBucketName(dirName) {
 			continue
 		}
 		metadata := BucketMetadata{
@@ -96,20 +84,27 @@ func (fs Filesystem) ListBuckets() ([]BucketMetadata, *probe.Error) {
 }
 
 // removeDuplicateBuckets - remove duplicate buckets.
-func removeDuplicateBuckets(elements []BucketMetadata) (result []BucketMetadata) {
-	// Use map to record duplicates as we find them.
-	duplicates := make(map[string]struct{})
-	for _, element := range elements {
-		if _, ok := duplicates[element.Name]; !ok {
-			duplicates[element.Name] = struct{}{}
-			result = append(result, element)
+func removeDuplicateBuckets(buckets []BucketMetadata) []BucketMetadata {
+	length := len(buckets) - 1
+	for i := 0; i < length; i++ {
+		for j := i + 1; j <= length; j++ {
+			if buckets[i].Name == buckets[j].Name {
+				if buckets[i].Created.Sub(buckets[j].Created) > 0 {
+					buckets[i] = buckets[length]
+				} else {
+					buckets[j] = buckets[length]
+				}
+				buckets = buckets[0:length]
+				length--
+				j--
+			}
 		}
 	}
-	return result
+	return buckets
 }
 
-// MakeBucket - PUT Bucket.
-func (fs Filesystem) MakeBucket(bucket, acl string) *probe.Error {
+// MakeBucket - PUT Bucket
+func (fs Filesystem) MakeBucket(bucket string) *probe.Error {
 	di, err := disk.GetInfo(fs.path)
 	if err != nil {
 		return probe.NewError(err)
@@ -127,12 +122,6 @@ func (fs Filesystem) MakeBucket(bucket, acl string) *probe.Error {
 		return probe.NewError(BucketNameInvalid{Bucket: bucket})
 	}
 
-	// Verify if bucket acl is valid.
-	if !IsValidBucketACL(acl) {
-		return probe.NewError(InvalidACL{ACL: acl})
-	}
-
-	// Get bucket path.
 	bucket = fs.denormalizeBucket(bucket)
 	bucketDir := filepath.Join(fs.path, bucket)
 	if _, e := os.Stat(bucketDir); e == nil {
@@ -143,33 +132,6 @@ func (fs Filesystem) MakeBucket(bucket, acl string) *probe.Error {
 	if e := os.Mkdir(bucketDir, 0700); e != nil {
 		return probe.NewError(err)
 	}
-
-	fi, e := os.Stat(bucketDir)
-	// Check if bucket exists.
-	if e != nil {
-		if os.IsNotExist(e) {
-			return probe.NewError(BucketNotFound{Bucket: bucket})
-		}
-		return probe.NewError(e)
-	}
-	if strings.TrimSpace(acl) == "" {
-		acl = "private"
-	}
-
-	// Get a new bucket name metadata.
-	bucketMetadata := &BucketMetadata{}
-	bucketMetadata.Name = fi.Name()
-	bucketMetadata.Created = fi.ModTime()
-	bucketMetadata.ACL = BucketACL(acl)
-
-	// Critical region hold a write lock.
-	fs.rwLock.Lock()
-	fs.buckets.Metadata[bucket] = bucketMetadata
-	if err := saveBucketsMetadata(*fs.buckets); err != nil {
-		fs.rwLock.Unlock()
-		return err.Trace(bucket)
-	}
-	fs.rwLock.Unlock()
 	return nil
 }
 
@@ -196,7 +158,6 @@ func (fs Filesystem) GetBucketMetadata(bucket string) (BucketMetadata, *probe.Er
 	if !IsValidBucketName(bucket) {
 		return BucketMetadata{}, probe.NewError(BucketNameInvalid{Bucket: bucket})
 	}
-
 	bucket = fs.denormalizeBucket(bucket)
 	// Get bucket path.
 	bucketDir := filepath.Join(fs.path, bucket)
@@ -208,62 +169,8 @@ func (fs Filesystem) GetBucketMetadata(bucket string) (BucketMetadata, *probe.Er
 		}
 		return BucketMetadata{}, probe.NewError(e)
 	}
-	fs.rwLock.RLock()
-	bucketMetadata, ok := fs.buckets.Metadata[bucket]
-	fs.rwLock.RUnlock()
-	// If metadata value is not found, get it from disk.
-	if !ok {
-		bucketMetadata = &BucketMetadata{}
-		bucketMetadata.Name = fi.Name()
-		bucketMetadata.Created = fi.ModTime()
-		bucketMetadata.ACL = BucketACL("private")
-	}
-	return *bucketMetadata, nil
-}
-
-// SetBucketMetadata - set bucket metadata.
-func (fs Filesystem) SetBucketMetadata(bucket string, metadata map[string]string) *probe.Error {
-	// Input validation.
-	if !IsValidBucketName(bucket) {
-		return probe.NewError(BucketNameInvalid{Bucket: bucket})
-	}
-	// Save the acl.
-	acl := metadata["acl"]
-	if !IsValidBucketACL(acl) {
-		return probe.NewError(InvalidACL{ACL: acl})
-	}
-	if strings.TrimSpace(acl) == "" {
-		acl = "private"
-	}
-	bucket = fs.denormalizeBucket(bucket)
-	bucketDir := filepath.Join(fs.path, bucket)
-	fi, e := os.Stat(bucketDir)
-	if e != nil {
-		// Check if bucket exists.
-		if os.IsNotExist(e) {
-			return probe.NewError(BucketNotFound{Bucket: bucket})
-		}
-		return probe.NewError(e)
-	}
-
-	// Critical region handle read lock.
-	fs.rwLock.RLock()
-	bucketMetadata, ok := fs.buckets.Metadata[bucket]
-	fs.rwLock.RUnlock()
-	if !ok {
-		bucketMetadata = &BucketMetadata{}
-		bucketMetadata.Name = fi.Name()
-		bucketMetadata.Created = fi.ModTime()
-	}
-	bucketMetadata.ACL = BucketACL(acl)
-
-	// Critical region handle write lock.
-	fs.rwLock.Lock()
-	fs.buckets.Metadata[bucket] = bucketMetadata
-	if err := saveBucketsMetadata(*fs.buckets); err != nil {
-		fs.rwLock.Unlock()
-		return err.Trace(bucket)
-	}
-	fs.rwLock.Unlock()
-	return nil
+	bucketMetadata := BucketMetadata{}
+	bucketMetadata.Name = fi.Name()
+	bucketMetadata.Created = fi.ModTime()
+	return bucketMetadata, nil
 }

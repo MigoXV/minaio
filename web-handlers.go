@@ -18,10 +18,10 @@ package main
 
 import (
 	"fmt"
-	"net"
 	"net/http"
 	"net/url"
 	"os"
+	"path"
 	"path/filepath"
 	"runtime"
 	"strconv"
@@ -30,16 +30,17 @@ import (
 
 	jwtgo "github.com/dgrijalva/jwt-go"
 	"github.com/dustin/go-humanize"
+	"github.com/gorilla/rpc/v2/json2"
 	"github.com/minio/minio-go"
-	"github.com/minio/minio-xl/pkg/probe"
 	"github.com/minio/minio/pkg/disk"
+	"github.com/minio/miniobrowser"
 )
 
-// isAuthenticated validates if any incoming request to be a valid JWT
-// authenticated request.
-func isAuthenticated(req *http.Request) bool {
-	jwt := InitJWT()
-	tokenRequest, e := jwtgo.ParseFromRequest(req, func(token *jwtgo.Token) (interface{}, error) {
+// isJWTReqAuthenticated validates if any incoming request to be a
+// valid JWT authenticated request.
+func isJWTReqAuthenticated(req *http.Request) bool {
+	jwt := initJWT()
+	token, e := jwtgo.ParseFromRequest(req, func(token *jwtgo.Token) (interface{}, error) {
 		if _, ok := token.Method.(*jwtgo.SigningMethodHMAC); !ok {
 			return nil, fmt.Errorf("Unexpected signing method: %v", token.Header["alg"])
 		}
@@ -48,13 +49,31 @@ func isAuthenticated(req *http.Request) bool {
 	if e != nil {
 		return false
 	}
-	return tokenRequest.Valid
+	return token.Valid
 }
 
+// GenericRep - reply structure for calls for which reply is success/failure
+// for ex. RemoveObject MakeBucket
+type GenericRep struct {
+	UIVersion string `json:"uiVersion"`
+}
+
+// ServerInfoRep - server info reply.
+type ServerInfoRep struct {
+	MinioVersion  string
+	MinioMemory   string
+	MinioPlatform string
+	MinioRuntime  string
+	UIVersion     string `json:"uiVersion"`
+}
+
+// ServerInfoArgs  - server info args.
+type ServerInfoArgs struct{}
+
 // ServerInfo - get server info.
-func (web *WebAPI) ServerInfo(r *http.Request, args *ServerInfoArgs, reply *ServerInfo) error {
-	if !isAuthenticated(r) {
-		return errUnAuthorizedRequest
+func (web *webAPI) ServerInfo(r *http.Request, args *ServerInfoArgs, reply *ServerInfoRep) error {
+	if !isJWTReqAuthenticated(r) {
+		return &json2.Error{Message: "Unauthorized request"}
 	}
 	host, err := os.Hostname()
 	if err != nil {
@@ -72,65 +91,129 @@ func (web *WebAPI) ServerInfo(r *http.Request, args *ServerInfoArgs, reply *Serv
 		runtime.GOOS,
 		runtime.GOARCH)
 	goruntime := fmt.Sprintf("Version: %s | CPUs: %s", runtime.Version(), strconv.Itoa(runtime.NumCPU()))
-	serverInfo := ServerInfo{}
-	serverInfo.MinioVersion = minioVersion
-	serverInfo.MinioMemory = mem
-	serverInfo.MinioPlatform = platform
-	serverInfo.MinioRuntime = goruntime
-	*reply = serverInfo
+	reply.MinioVersion = minioVersion
+	reply.MinioMemory = mem
+	reply.MinioPlatform = platform
+	reply.MinioRuntime = goruntime
+	reply.UIVersion = miniobrowser.UIVersion
 	return nil
+}
+
+// DiskInfoArgs - disk info args.
+type DiskInfoArgs struct{}
+
+// DiskInfoRep - disk info reply.
+type DiskInfoRep struct {
+	DiskInfo  disk.Info `json:"diskInfo"`
+	UIVersion string    `json:"uiVersion"`
 }
 
 // DiskInfo - get disk statistics.
-func (web *WebAPI) DiskInfo(r *http.Request, args *DiskInfoArgs, reply *disk.Info) error {
-	if !isAuthenticated(r) {
-		return errUnAuthorizedRequest
+func (web *webAPI) DiskInfo(r *http.Request, args *DiskInfoArgs, reply *DiskInfoRep) error {
+	if !isJWTReqAuthenticated(r) {
+		return &json2.Error{Message: "Unauthorized request"}
 	}
 	info, e := disk.GetInfo(web.FSPath)
 	if e != nil {
-		return e
+		return &json2.Error{Message: e.Error()}
 	}
-	*reply = info
+	reply.DiskInfo = info
+	reply.UIVersion = miniobrowser.UIVersion
 	return nil
+}
+
+// MakeBucketArgs - make bucket args.
+type MakeBucketArgs struct {
+	BucketName string `json:"bucketName"`
 }
 
 // MakeBucket - make a bucket.
-func (web *WebAPI) MakeBucket(r *http.Request, args *MakeBucketArgs, reply *string) error {
-	if !isAuthenticated(r) {
-		return errUnAuthorizedRequest
+func (web *webAPI) MakeBucket(r *http.Request, args *MakeBucketArgs, reply *GenericRep) error {
+	if !isJWTReqAuthenticated(r) {
+		return &json2.Error{Message: "Unauthorized request"}
 	}
-	return web.Client.MakeBucket(args.BucketName, "", "")
-}
-
-// ListBuckets - list buckets api.
-func (web *WebAPI) ListBuckets(r *http.Request, args *ListBucketsArgs, reply *[]BucketInfo) error {
-	if !isAuthenticated(r) {
-		return errUnAuthorizedRequest
-	}
-	buckets, e := web.Client.ListBuckets()
+	reply.UIVersion = miniobrowser.UIVersion
+	e := web.Client.MakeBucket(args.BucketName, "", "")
 	if e != nil {
-		return e
-	}
-	for _, bucket := range buckets {
-		*reply = append(*reply, BucketInfo{
-			Name:         bucket.Name,
-			CreationDate: bucket.CreationDate,
-		})
+		return &json2.Error{Message: e.Error()}
 	}
 	return nil
 }
 
+// ListBucketsArgs - list bucket args.
+type ListBucketsArgs struct{}
+
+// ListBucketsRep - list buckets response
+type ListBucketsRep struct {
+	Buckets   []BucketInfo `json:"buckets"`
+	UIVersion string       `json:"uiVersion"`
+}
+
+// BucketInfo container for list buckets metadata.
+type BucketInfo struct {
+	// The name of the bucket.
+	Name string `json:"name"`
+	// Date the bucket was created.
+	CreationDate time.Time `json:"creationDate"`
+}
+
+// ListBuckets - list buckets api.
+func (web *webAPI) ListBuckets(r *http.Request, args *ListBucketsArgs, reply *ListBucketsRep) error {
+	if !isJWTReqAuthenticated(r) {
+		return &json2.Error{Message: "Unauthorized request"}
+	}
+	buckets, e := web.Client.ListBuckets()
+	if e != nil {
+		return &json2.Error{Message: e.Error()}
+	}
+	for _, bucket := range buckets {
+		// List all buckets which are not private.
+		if bucket.Name != path.Base(privateBucket) {
+			reply.Buckets = append(reply.Buckets, BucketInfo{
+				Name:         bucket.Name,
+				CreationDate: bucket.CreationDate,
+			})
+		}
+	}
+	reply.UIVersion = miniobrowser.UIVersion
+	return nil
+}
+
+// ListObjectsArgs - list object args.
+type ListObjectsArgs struct {
+	BucketName string `json:"bucketName"`
+	Prefix     string `json:"prefix"`
+}
+
+// ListObjectsRep - list objects response.
+type ListObjectsRep struct {
+	Objects   []ObjectInfo `json:"objects"`
+	UIVersion string       `json:"uiVersion"`
+}
+
+// ObjectInfo container for list objects metadata.
+type ObjectInfo struct {
+	// Name of the object
+	Key string `json:"name"`
+	// Date and time the object was last modified.
+	LastModified time.Time `json:"lastModified"`
+	// Size in bytes of the object.
+	Size int64 `json:"size"`
+	// ContentType is mime type of the object.
+	ContentType string `json:"contentType"`
+}
+
 // ListObjects - list objects api.
-func (web *WebAPI) ListObjects(r *http.Request, args *ListObjectsArgs, reply *[]ObjectInfo) error {
-	if !isAuthenticated(r) {
-		return errUnAuthorizedRequest
+func (web *webAPI) ListObjects(r *http.Request, args *ListObjectsArgs, reply *ListObjectsRep) error {
+	if !isJWTReqAuthenticated(r) {
+		return &json2.Error{Message: "Unauthorized request"}
 	}
 	doneCh := make(chan struct{})
 	defer close(doneCh)
 
 	for object := range web.Client.ListObjects(args.BucketName, args.Prefix, false, doneCh) {
 		if object.Err != nil {
-			return object.Err
+			return &json2.Error{Message: object.Err.Error()}
 		}
 		objectInfo := ObjectInfo{
 			Key:          object.Key,
@@ -143,128 +226,141 @@ func (web *WebAPI) ListObjects(r *http.Request, args *ListObjectsArgs, reply *[]
 		if !strings.HasSuffix(object.Key, "/") && object.Size > 0 {
 			objectStatInfo, e := web.Client.StatObject(args.BucketName, object.Key)
 			if e != nil {
-				return e
+				return &json2.Error{Message: e.Error()}
 			}
 			objectInfo.ContentType = objectStatInfo.ContentType
 		}
-		*reply = append(*reply, objectInfo)
+		reply.Objects = append(reply.Objects, objectInfo)
 	}
+	reply.UIVersion = miniobrowser.UIVersion
 	return nil
 }
 
-func getTargetHost(apiAddress, targetHost string) (string, *probe.Error) {
-	if targetHost != "" {
-		_, port, e := net.SplitHostPort(apiAddress)
-		if e != nil {
-			return "", probe.NewError(e)
-		}
-		host, _, e := net.SplitHostPort(targetHost)
-		if e != nil {
-			return "", probe.NewError(e)
-		}
-		targetHost = net.JoinHostPort(host, port)
-	}
-	return targetHost, nil
+// PutObjectURLArgs - args to generate url for upload access.
+type PutObjectURLArgs struct {
+	TargetHost  string `json:"targetHost"`
+	TargetProto string `json:"targetProto"`
+	BucketName  string `json:"bucketName"`
+	ObjectName  string `json:"objectName"`
+}
+
+// PutObjectURLRep - reply for presigned upload url request.
+type PutObjectURLRep struct {
+	URL       string `json:"url"`
+	UIVersion string `json:"uiVersion"`
 }
 
 // PutObjectURL - generates url for upload access.
-func (web *WebAPI) PutObjectURL(r *http.Request, args *PutObjectURLArgs, reply *string) error {
-	if !isAuthenticated(r) {
-		return errUnAuthorizedRequest
+func (web *webAPI) PutObjectURL(r *http.Request, args *PutObjectURLArgs, reply *PutObjectURLRep) error {
+	if !isJWTReqAuthenticated(r) {
+		return &json2.Error{Message: "Unauthorized request"}
 	}
-	targetHost, err := getTargetHost(web.apiAddress, args.TargetHost)
-	if err != nil {
-		return probe.WrapError(err)
-	}
-	client, e := minio.NewV4(targetHost, web.accessKeyID, web.secretAccessKey, web.inSecure)
+
+	// disableSSL is true if no 'https:' proto is found.
+	disableSSL := (args.TargetProto != "https:")
+
+	client, e := minio.New(args.TargetHost, web.accessKeyID, web.secretAccessKey, disableSSL)
 	if e != nil {
-		return e
+		return &json2.Error{Message: e.Error()}
 	}
 	signedURLStr, e := client.PresignedPutObject(args.BucketName, args.ObjectName, time.Duration(60*60)*time.Second)
 	if e != nil {
-		return e
+		return &json2.Error{Message: e.Error()}
 	}
-	*reply = signedURLStr
+	reply.URL = signedURLStr
+	reply.UIVersion = miniobrowser.UIVersion
 	return nil
 }
 
+// GetObjectURLArgs - args to generate url for download access.
+type GetObjectURLArgs struct {
+	TargetHost  string `json:"targetHost"`
+	TargetProto string `json:"targetProto"`
+	BucketName  string `json:"bucketName"`
+	ObjectName  string `json:"objectName"`
+}
+
+// GetObjectURLRep - reply for presigned download url request.
+type GetObjectURLRep struct {
+	URL       string `json:"url"`
+	UIVersion string `json:"uiVersion"`
+}
+
 // GetObjectURL - generates url for download access.
-func (web *WebAPI) GetObjectURL(r *http.Request, args *GetObjectURLArgs, reply *string) error {
-	if !isAuthenticated(r) {
-		return errUnAuthorizedRequest
+func (web *webAPI) GetObjectURL(r *http.Request, args *GetObjectURLArgs, reply *GetObjectURLRep) error {
+	if !isJWTReqAuthenticated(r) {
+		return &json2.Error{Message: "Unauthorized request"}
 	}
 
 	// See if object exists.
 	_, e := web.Client.StatObject(args.BucketName, args.ObjectName)
 	if e != nil {
-		return e
+		return &json2.Error{Message: e.Error()}
 	}
 
-	targetHost, err := getTargetHost(web.apiAddress, args.TargetHost)
-	if err != nil {
-		return probe.WrapError(err)
-	}
-	client, e := minio.NewV4(targetHost, web.accessKeyID, web.secretAccessKey, web.inSecure)
+	// disableSSL is true if no 'https:' proto is found.
+	disableSSL := (args.TargetProto != "https:")
+
+	client, e := minio.New(args.TargetHost, web.accessKeyID, web.secretAccessKey, disableSSL)
 	if e != nil {
-		return e
+		return &json2.Error{Message: e.Error()}
 	}
+
 	reqParams := make(url.Values)
 	// Set content disposition for browser to download the file.
 	reqParams.Set("response-content-disposition", fmt.Sprintf(`attachment; filename="%s"`, filepath.Base(args.ObjectName)))
 	signedURLStr, e := client.PresignedGetObject(args.BucketName, args.ObjectName, time.Duration(60*60)*time.Second, reqParams)
 	if e != nil {
-		return e
+		return &json2.Error{Message: e.Error()}
 	}
-	*reply = signedURLStr
+	reply.URL = signedURLStr
+	reply.UIVersion = miniobrowser.UIVersion
 	return nil
+}
+
+// RemoveObjectArgs - args to remove an object
+type RemoveObjectArgs struct {
+	TargetHost string `json:"targetHost"`
+	BucketName string `json:"bucketName"`
+	ObjectName string `json:"objectName"`
 }
 
 // RemoveObject - removes an object.
-func (web *WebAPI) RemoveObject(r *http.Request, args *RemoveObjectArgs, reply *int) error {
-	if !isAuthenticated(r) {
-		return errUnAuthorizedRequest
+func (web *webAPI) RemoveObject(r *http.Request, args *RemoveObjectArgs, reply *GenericRep) error {
+	if !isJWTReqAuthenticated(r) {
+		return &json2.Error{Message: "Unauthorized request"}
 	}
-
+	reply.UIVersion = miniobrowser.UIVersion
 	e := web.Client.RemoveObject(args.BucketName, args.ObjectName)
 	if e != nil {
-		return e
+		return &json2.Error{Message: e.Error()}
 	}
-	*reply = 0
 	return nil
 }
 
+// LoginArgs - login arguments.
+type LoginArgs struct {
+	Username string `json:"username" form:"username"`
+	Password string `json:"password" form:"password"`
+}
+
+// LoginRep - login reply.
+type LoginRep struct {
+	Token     string `json:"token"`
+	UIVersion string `json:"uiVersion"`
+}
+
 // Login - user login handler.
-func (web *WebAPI) Login(r *http.Request, args *LoginArgs, reply *AuthToken) error {
-	jwt := InitJWT()
+func (web *webAPI) Login(r *http.Request, args *LoginArgs, reply *LoginRep) error {
+	jwt := initJWT()
 	if jwt.Authenticate(args.Username, args.Password) {
 		token, err := jwt.GenerateToken(args.Username)
 		if err != nil {
-			return probe.WrapError(err.Trace())
+			return &json2.Error{Message: err.Cause.Error(), Data: err.String()}
 		}
 		reply.Token = token
+		reply.UIVersion = miniobrowser.UIVersion
 		return nil
 	}
-	return errUnAuthorizedRequest
-}
-
-// RefreshToken - refresh token handler.
-func (web *WebAPI) RefreshToken(r *http.Request, args *LoginArgs, reply *AuthToken) error {
-	if isAuthenticated(r) {
-		jwt := InitJWT()
-		token, err := jwt.GenerateToken(args.Username)
-		if err != nil {
-			return probe.WrapError(err.Trace())
-		}
-		reply.Token = token
-		return nil
-	}
-	return errUnAuthorizedRequest
-}
-
-// Logout - user logout.
-func (web *WebAPI) Logout(r *http.Request, arg *string, reply *string) error {
-	if isAuthenticated(r) {
-		return nil
-	}
-	return errUnAuthorizedRequest
+	return &json2.Error{Message: "Invalid credentials"}
 }

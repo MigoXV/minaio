@@ -21,7 +21,7 @@ import (
 	"encoding/base64"
 	"regexp"
 
-	"github.com/minio/minio-xl/pkg/probe"
+	"github.com/minio/minio/pkg/probe"
 )
 
 const (
@@ -36,6 +36,12 @@ func isValidAccessKey(accessKeyID string) bool {
 	}
 	regex := regexp.MustCompile("^[A-Z0-9\\-\\.\\_\\~]{20}$")
 	return regex.MatchString(accessKeyID)
+}
+
+// isValidSecretKey - validate secret key
+func isValidSecretKey(secretKeyID string) bool {
+	regex := regexp.MustCompile("^[a-zA-Z0-9\\-\\.\\_\\~]{40}$")
+	return regex.MatchString(secretKeyID)
 }
 
 // generateAccessKeyID - generate random alpha numeric value using only uppercase characters
