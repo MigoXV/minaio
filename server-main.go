@@ -27,6 +27,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"syscall"
 
 	"github.com/fatih/color"
 	"github.com/minio/cli"
@@ -236,10 +237,6 @@ func initServer() (*configV2, *probe.Error) {
 	if err := setLogger(conf); err != nil {
 		return nil, err.Trace()
 	}
-	if conf != nil {
-		console.Println()
-		console.Println(accessKeys{conf})
-	}
 	return conf, nil
 }
 
@@ -276,6 +273,27 @@ func getPort(address string) int {
 // on 127.0.0.1 even though minio server is running. So before we start
 // the minio server we make sure that the port is free on all the IPs.
 func checkPortAvailability(port int) {
+	isAddrInUse := func(e error) bool {
+		// Check if the syscall error is EADDRINUSE.
+		// EADDRINUSE is the system call error if another process is
+		// already listening at the specified port.
+		neterr, ok := e.(*net.OpError)
+		if !ok {
+			return false
+		}
+		osErr, ok := neterr.Err.(*os.SyscallError)
+		if !ok {
+			return false
+		}
+		sysErr, ok := osErr.Err.(syscall.Errno)
+		if !ok {
+			return false
+		}
+		if sysErr != syscall.EADDRINUSE {
+			return false
+		}
+		return true
+	}
 	ifcs, e := net.Interfaces()
 	if e != nil {
 		fatalIf(probe.NewError(e), "Unable to list interfaces.", nil)
@@ -299,7 +317,13 @@ func checkPortAvailability(port int) {
 			tcpAddr := net.TCPAddr{IP: ip, Port: port, Zone: ifc.Name}
 			l, e := net.ListenTCP(network, &tcpAddr)
 			if e != nil {
-				fatalIf(probe.NewError(e), fmt.Sprintf("Unable to listen on IP %s, port %.d", tcpAddr.IP, tcpAddr.Port), nil)
+				if isAddrInUse(e) {
+					// Fail if port is already in use.
+					fatalIf(probe.NewError(e), fmt.Sprintf("Unable to listen on IP %s, port %.d", tcpAddr.IP, tcpAddr.Port), nil)
+				} else {
+					// Ignore other errors.
+					continue
+				}
 			}
 			e = l.Close()
 			if e != nil {
@@ -314,14 +338,14 @@ func serverMain(c *cli.Context) {
 	address := c.GlobalString("address")
 	checkPortAvailability(getPort(address))
 
-	conf, err := initServer()
-	fatalIf(err.Trace(), "Failed to read config for minio.", nil)
-
 	certFile := c.GlobalString("cert")
 	keyFile := c.GlobalString("key")
 	if (certFile != "" && keyFile == "") || (certFile == "" && keyFile != "") {
 		fatalIf(probe.NewError(errInvalidArgument), "Both certificate and key are required to enable https.", nil)
 	}
+
+	conf, err := initServer()
+	fatalIf(err.Trace(), "Failed to read config for minio.", nil)
 
 	accessKey := os.Getenv("MINIO_ACCESS_KEY")
 	secretKey := os.Getenv("MINIO_SECRET_KEY")
@@ -369,6 +393,10 @@ func serverMain(c *cli.Context) {
 	// configure server.
 	apiServer, err := configureServer(serverConfig)
 	errorIf(err.Trace(), "Failed to configure API server.", nil)
+
+	console.Println()
+	// Print access keys and region.
+	console.Println(accessKeys{conf})
 
 	console.Println("\nMinio Object Storage:")
 	printServerMsg(apiServer)

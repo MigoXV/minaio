@@ -38,7 +38,7 @@ func (fs Filesystem) ListObjects(bucket, prefix, marker, delimiter string, maxKe
 
 	bucket = fs.denormalizeBucket(bucket)
 
-	if status, err := IsDirExist(filepath.Join(fs.path, bucket)); !status {
+	if status, err := isDirExist(filepath.Join(fs.path, bucket)); !status {
 		if err == nil {
 			return result, probe.NewError(BucketNotFound{Bucket: bucket})
 		} else if os.IsNotExist(err) {
@@ -64,7 +64,12 @@ func (fs Filesystem) ListObjects(bucket, prefix, marker, delimiter string, maxKe
 		}
 	}
 
-	if maxKeys <= 0 || maxKeys > listObjectsLimit {
+	// Return empty response for a valid request when maxKeys is 0.
+	if maxKeys == 0 {
+		return result, nil
+	}
+
+	if maxKeys < 0 || maxKeys > listObjectsLimit {
 		maxKeys = listObjectsLimit
 	}
 
@@ -106,17 +111,15 @@ func (fs Filesystem) ListObjects(bucket, prefix, marker, delimiter string, maxKe
 			continue
 		}
 
+		// Add the bucket.
+		objInfo.Bucket = bucket
+
 		if strings.HasPrefix(objInfo.Name, prefix) {
 			if objInfo.Name > marker {
 				if objInfo.IsDir {
 					result.Prefixes = append(result.Prefixes, objInfo.Name)
 				} else {
-					result.Objects = append(result.Objects, ObjectMetadata{
-						Bucket:       bucket,
-						Object:       objInfo.Name,
-						LastModified: objInfo.ModifiedTime,
-						Size:         objInfo.Size,
-					})
+					result.Objects = append(result.Objects, objInfo)
 				}
 				nextMarker = objInfo.Name
 				i++
