@@ -1,5 +1,5 @@
 /*
- * Minio Cloud Storage, (C) 2015 Minio, Inc.
+ * Minio Cloud Storage, (C) 2015, 2016 Minio, Inc.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -26,6 +26,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"encoding/base64"
@@ -34,23 +35,23 @@ import (
 	"net/http"
 	"net/http/httptest"
 
-	"github.com/minio/minio/pkg/fs"
 	. "gopkg.in/check.v1"
 )
 
+// Concurreny level.
 const (
-	yyyymmdd = "20060102"
+	ConcurrencyLevel = 10
 )
 
-type MyAPIFSCacheSuite struct {
-	root            string
-	req             *http.Request
-	body            io.ReadSeeker
-	accessKeyID     string
-	secretAccessKey string
+// API suite container.
+type MyAPISuite struct {
+	root       string
+	req        *http.Request
+	body       io.ReadSeeker
+	credential credential
 }
 
-var _ = Suite(&MyAPIFSCacheSuite{})
+var _ = Suite(&MyAPISuite{})
 
 var testAPIFSCacheServer *httptest.Server
 
@@ -69,7 +70,7 @@ func getFreePort() int {
 	return l.Addr().(*net.TCPAddr).Port
 }
 
-func (s *MyAPIFSCacheSuite) SetUpSuite(c *C) {
+func (s *MyAPISuite) SetUpSuite(c *C) {
 	root, e := ioutil.TempDir(os.TempDir(), "api-")
 	c.Assert(e, IsNil)
 	s.root = root
@@ -77,35 +78,32 @@ func (s *MyAPIFSCacheSuite) SetUpSuite(c *C) {
 	fsroot, e := ioutil.TempDir(os.TempDir(), "api-")
 	c.Assert(e, IsNil)
 
-	accessKeyID, err := generateAccessKeyID()
-	c.Assert(err, IsNil)
-	secretAccessKey, err := generateSecretAccessKey()
-	c.Assert(err, IsNil)
+	// Initialize server config.
+	initConfig()
 
-	conf := newConfigV2()
-	conf.Credentials.AccessKeyID = string(accessKeyID)
-	conf.Credentials.SecretAccessKey = string(secretAccessKey)
-	s.accessKeyID = string(accessKeyID)
-	s.secretAccessKey = string(secretAccessKey)
+	// Set port.
+	addr := ":" + strconv.Itoa(getFreePort())
 
-	// do this only once here
+	// Get credential.
+	s.credential = serverConfig.GetCredential()
+
+	// Set a default region.
+	serverConfig.SetRegion("us-east-1")
+
+	// Do this only once here
 	setGlobalConfigPath(root)
 
-	c.Assert(saveConfig(conf), IsNil)
+	// Save config.
+	c.Assert(serverConfig.Save(), IsNil)
 
-	cloudServer := cloudServerConfig{
-		Address:         ":" + strconv.Itoa(getFreePort()),
-		Path:            fsroot,
-		MinFreeDisk:     0,
-		AccessKeyID:     s.accessKeyID,
-		SecretAccessKey: s.secretAccessKey,
-		Region:          "us-east-1",
-	}
-	httpHandler := serverHandler(cloudServer)
-	testAPIFSCacheServer = httptest.NewServer(httpHandler)
+	fs, err := newFS(fsroot)
+	c.Assert(err, IsNil)
+
+	apiServer := configureServer(addr, fs)
+	testAPIFSCacheServer = httptest.NewServer(apiServer.Handler)
 }
 
-func (s *MyAPIFSCacheSuite) TearDownSuite(c *C) {
+func (s *MyAPISuite) TearDownSuite(c *C) {
 	os.RemoveAll(s.root)
 	testAPIFSCacheServer.Close()
 }
@@ -145,7 +143,7 @@ var ignoredHeaders = map[string]bool{
 	"User-Agent":     true,
 }
 
-func (s *MyAPIFSCacheSuite) newRequest(method, urlStr string, contentLength int64, body io.ReadSeeker) (*http.Request, error) {
+func (s *MyAPISuite) newRequest(method, urlStr string, contentLength int64, body io.ReadSeeker) (*http.Request, error) {
 	if method == "" {
 		method = "POST"
 	}
@@ -158,29 +156,31 @@ func (s *MyAPIFSCacheSuite) newRequest(method, urlStr string, contentLength int6
 
 	req.Header.Set("x-amz-date", t.Format(iso8601Format))
 
-	// add Content-Length
+	// Add Content-Length
 	req.ContentLength = contentLength
 
-	// add body
+	// Save for subsequent use
+	var hashedPayload string
 	switch {
 	case body == nil:
-		req.Body = nil
+		hashedPayload = hex.EncodeToString(sum256([]byte{}))
 	default:
+		payloadBytes, e := ioutil.ReadAll(body)
+		if e != nil {
+			return nil, e
+		}
+		hashedPayload = hex.EncodeToString(sum256(payloadBytes))
+		md5base64 := base64.StdEncoding.EncodeToString(sumMD5(payloadBytes))
+		req.Header.Set("Content-Md5", md5base64)
+	}
+	req.Header.Set("x-amz-content-sha256", hashedPayload)
+
+	// Seek back to beginning.
+	if body != nil {
+		body.Seek(0, 0)
+		// Add body
 		req.Body = ioutil.NopCloser(body)
 	}
-
-	// save for subsequent use
-	hash := func() string {
-		switch {
-		case body == nil:
-			return hex.EncodeToString(sum256([]byte{}))
-		default:
-			sum256Bytes, _ := sum256Reader(body)
-			return hex.EncodeToString(sum256Bytes)
-		}
-	}
-	hashedPayload := hash()
-	req.Header.Set("x-amz-content-sha256", hashedPayload)
 
 	var headers []string
 	vals := make(map[string][]string)
@@ -249,7 +249,7 @@ func (s *MyAPIFSCacheSuite) newRequest(method, urlStr string, contentLength int6
 	stringToSign = stringToSign + scope + "\n"
 	stringToSign = stringToSign + hex.EncodeToString(sum256([]byte(canonicalRequest)))
 
-	date := sumHMAC([]byte("AWS4"+s.secretAccessKey), []byte(t.Format(yyyymmdd)))
+	date := sumHMAC([]byte("AWS4"+s.credential.SecretAccessKey), []byte(t.Format(yyyymmdd)))
 	region := sumHMAC(date, []byte("us-east-1"))
 	service := sumHMAC(region, []byte("s3"))
 	signingKey := sumHMAC(service, []byte("aws4_request"))
@@ -258,7 +258,7 @@ func (s *MyAPIFSCacheSuite) newRequest(method, urlStr string, contentLength int6
 
 	// final Authorization header
 	parts := []string{
-		"AWS4-HMAC-SHA256" + " Credential=" + s.accessKeyID + "/" + scope,
+		"AWS4-HMAC-SHA256" + " Credential=" + s.credential.AccessKeyID + "/" + scope,
 		"SignedHeaders=" + signedHeaders,
 		"Signature=" + signature,
 	}
@@ -268,18 +268,18 @@ func (s *MyAPIFSCacheSuite) newRequest(method, urlStr string, contentLength int6
 	return req, nil
 }
 
-func (s *MyAPIFSCacheSuite) TestAuth(c *C) {
-	secretID, err := generateSecretAccessKey()
+func (s *MyAPISuite) TestAuth(c *C) {
+	secretID, err := genSecretAccessKey()
 	c.Assert(err, IsNil)
 
-	accessID, err := generateAccessKeyID()
+	accessID, err := genAccessKeyID()
 	c.Assert(err, IsNil)
 
 	c.Assert(len(secretID), Equals, minioSecretID)
 	c.Assert(len(accessID), Equals, minioAccessID)
 }
 
-func (s *MyAPIFSCacheSuite) TestBucketPolicy(c *C) {
+func (s *MyAPISuite) TestBucketPolicy(c *C) {
 	// Sample bucket policy.
 	bucketPolicyBuf := `{
     "Version": "2012-10-17",
@@ -349,7 +349,7 @@ func (s *MyAPIFSCacheSuite) TestBucketPolicy(c *C) {
 	c.Assert(response.StatusCode, Equals, http.StatusNoContent)
 }
 
-func (s *MyAPIFSCacheSuite) TestDeleteBucket(c *C) {
+func (s *MyAPISuite) TestDeleteBucket(c *C) {
 	request, err := s.newRequest("PUT", testAPIFSCacheServer.URL+"/deletebucket", 0, nil)
 	c.Assert(err, IsNil)
 
@@ -367,7 +367,7 @@ func (s *MyAPIFSCacheSuite) TestDeleteBucket(c *C) {
 	c.Assert(response.StatusCode, Equals, http.StatusNoContent)
 }
 
-func (s *MyAPIFSCacheSuite) TestDeleteObject(c *C) {
+func (s *MyAPISuite) TestDeleteObject(c *C) {
 	request, err := s.newRequest("PUT", testAPIFSCacheServer.URL+"/deletebucketobject", 0, nil)
 	c.Assert(err, IsNil)
 
@@ -392,7 +392,7 @@ func (s *MyAPIFSCacheSuite) TestDeleteObject(c *C) {
 	c.Assert(response.StatusCode, Equals, http.StatusNoContent)
 }
 
-func (s *MyAPIFSCacheSuite) TestNonExistantBucket(c *C) {
+func (s *MyAPISuite) TestNonExistantBucket(c *C) {
 	request, err := s.newRequest("HEAD", testAPIFSCacheServer.URL+"/nonexistantbucket", 0, nil)
 	c.Assert(err, IsNil)
 
@@ -402,7 +402,7 @@ func (s *MyAPIFSCacheSuite) TestNonExistantBucket(c *C) {
 	c.Assert(response.StatusCode, Equals, http.StatusNotFound)
 }
 
-func (s *MyAPIFSCacheSuite) TestEmptyObject(c *C) {
+func (s *MyAPISuite) TestEmptyObject(c *C) {
 	request, err := s.newRequest("PUT", testAPIFSCacheServer.URL+"/emptyobject", 0, nil)
 	c.Assert(err, IsNil)
 
@@ -433,7 +433,7 @@ func (s *MyAPIFSCacheSuite) TestEmptyObject(c *C) {
 	c.Assert(true, Equals, bytes.Equal(responseBody, buffer.Bytes()))
 }
 
-func (s *MyAPIFSCacheSuite) TestBucket(c *C) {
+func (s *MyAPISuite) TestBucket(c *C) {
 	request, err := s.newRequest("PUT", testAPIFSCacheServer.URL+"/bucket", 0, nil)
 	c.Assert(err, IsNil)
 
@@ -451,7 +451,7 @@ func (s *MyAPIFSCacheSuite) TestBucket(c *C) {
 	c.Assert(response.StatusCode, Equals, http.StatusOK)
 }
 
-func (s *MyAPIFSCacheSuite) TestObject(c *C) {
+func (s *MyAPISuite) TestObject(c *C) {
 	buffer := bytes.NewReader([]byte("hello world"))
 	request, err := s.newRequest("PUT", testAPIFSCacheServer.URL+"/testobject", 0, nil)
 	c.Assert(err, IsNil)
@@ -483,7 +483,7 @@ func (s *MyAPIFSCacheSuite) TestObject(c *C) {
 
 }
 
-func (s *MyAPIFSCacheSuite) TestMultipleObjects(c *C) {
+func (s *MyAPISuite) TestMultipleObjects(c *C) {
 	request, err := s.newRequest("PUT", testAPIFSCacheServer.URL+"/multipleobjects", 0, nil)
 	c.Assert(err, IsNil)
 
@@ -570,7 +570,7 @@ func (s *MyAPIFSCacheSuite) TestMultipleObjects(c *C) {
 	c.Assert(true, Equals, bytes.Equal(responseBody, []byte("hello three")))
 }
 
-func (s *MyAPIFSCacheSuite) TestNotImplemented(c *C) {
+func (s *MyAPISuite) TestNotImplemented(c *C) {
 	request, err := s.newRequest("GET", testAPIFSCacheServer.URL+"/bucket/object?policy", 0, nil)
 	c.Assert(err, IsNil)
 
@@ -580,7 +580,7 @@ func (s *MyAPIFSCacheSuite) TestNotImplemented(c *C) {
 	c.Assert(response.StatusCode, Equals, http.StatusNotImplemented)
 }
 
-func (s *MyAPIFSCacheSuite) TestHeader(c *C) {
+func (s *MyAPISuite) TestHeader(c *C) {
 	request, err := s.newRequest("GET", testAPIFSCacheServer.URL+"/bucket/object", 0, nil)
 	c.Assert(err, IsNil)
 
@@ -591,28 +591,41 @@ func (s *MyAPIFSCacheSuite) TestHeader(c *C) {
 	verifyError(c, response, "NoSuchKey", "The specified key does not exist.", http.StatusNotFound)
 }
 
-func (s *MyAPIFSCacheSuite) TestPutBucket(c *C) {
-	request, err := s.newRequest("PUT", testAPIFSCacheServer.URL+"/put-bucket", 0, nil)
+func (s *MyAPISuite) TestPutBucket(c *C) {
+	// Block 1: Testing for racey access
+	// The assertion is removed from this block since the purpose of this block is to find races
+	// The purpose this block is not to check for correctness of functionality
+	// Run the test with -race flag to utilize this
+	var wg sync.WaitGroup
+	for i := 0; i < ConcurrencyLevel; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			request, err := s.newRequest("PUT", testAPIFSCacheServer.URL+"/put-bucket", 0, nil)
+			c.Assert(err, IsNil)
+
+			client := http.Client{}
+			response, err := client.Do(request)
+			defer response.Body.Close()
+		}()
+	}
+	wg.Wait()
+
+	//Block 2: testing for correctness of the functionality
+	request, err := s.newRequest("PUT", testAPIFSCacheServer.URL+"/put-bucket-slash/", 0, nil)
 	c.Assert(err, IsNil)
 
 	client := http.Client{}
 	response, err := client.Do(request)
 	c.Assert(err, IsNil)
 	c.Assert(response.StatusCode, Equals, http.StatusOK)
+	response.Body.Close()
 
-	request, err = s.newRequest("PUT", testAPIFSCacheServer.URL+"/put-bucket-slash/", 0, nil)
-	c.Assert(err, IsNil)
-
-	client = http.Client{}
-	response, err = client.Do(request)
-	c.Assert(err, IsNil)
-	c.Assert(response.StatusCode, Equals, http.StatusOK)
 }
 
-func (s *MyAPIFSCacheSuite) TestCopyObject(c *C) {
+func (s *MyAPISuite) TestCopyObject(c *C) {
 	request, err := s.newRequest("PUT", testAPIFSCacheServer.URL+"/put-object-copy", 0, nil)
 	c.Assert(err, IsNil)
-	request.Header.Add("x-amz-acl", "private")
 
 	client := http.Client{}
 	response, err := client.Do(request)
@@ -647,7 +660,7 @@ func (s *MyAPIFSCacheSuite) TestCopyObject(c *C) {
 	c.Assert(string(object), Equals, "hello world")
 }
 
-func (s *MyAPIFSCacheSuite) TestPutObject(c *C) {
+func (s *MyAPISuite) TestPutObject(c *C) {
 	request, err := s.newRequest("PUT", testAPIFSCacheServer.URL+"/put-object", 0, nil)
 	c.Assert(err, IsNil)
 
@@ -665,7 +678,7 @@ func (s *MyAPIFSCacheSuite) TestPutObject(c *C) {
 	c.Assert(response.StatusCode, Equals, http.StatusOK)
 }
 
-func (s *MyAPIFSCacheSuite) TestListBuckets(c *C) {
+func (s *MyAPISuite) TestListBuckets(c *C) {
 	request, err := s.newRequest("GET", testAPIFSCacheServer.URL+"/", 0, nil)
 	c.Assert(err, IsNil)
 
@@ -680,7 +693,7 @@ func (s *MyAPIFSCacheSuite) TestListBuckets(c *C) {
 	c.Assert(err, IsNil)
 }
 
-func (s *MyAPIFSCacheSuite) TestNotBeAbleToCreateObjectInNonexistantBucket(c *C) {
+func (s *MyAPISuite) TestNotBeAbleToCreateObjectInNonexistantBucket(c *C) {
 	buffer1 := bytes.NewReader([]byte("hello world"))
 	request, err := s.newRequest("PUT", testAPIFSCacheServer.URL+"/innonexistantbucket/object", int64(buffer1.Len()), buffer1)
 	c.Assert(err, IsNil)
@@ -691,7 +704,7 @@ func (s *MyAPIFSCacheSuite) TestNotBeAbleToCreateObjectInNonexistantBucket(c *C)
 	verifyError(c, response, "NoSuchBucket", "The specified bucket does not exist.", http.StatusNotFound)
 }
 
-func (s *MyAPIFSCacheSuite) TestHeadOnObject(c *C) {
+func (s *MyAPISuite) TestHeadOnObject(c *C) {
 	request, err := s.newRequest("PUT", testAPIFSCacheServer.URL+"/headonobject", 0, nil)
 	c.Assert(err, IsNil)
 
@@ -734,7 +747,7 @@ func (s *MyAPIFSCacheSuite) TestHeadOnObject(c *C) {
 	c.Assert(response.StatusCode, Equals, http.StatusPreconditionFailed)
 }
 
-func (s *MyAPIFSCacheSuite) TestHeadOnBucket(c *C) {
+func (s *MyAPISuite) TestHeadOnBucket(c *C) {
 	request, err := s.newRequest("PUT", testAPIFSCacheServer.URL+"/headonbucket", 0, nil)
 	c.Assert(err, IsNil)
 
@@ -751,7 +764,7 @@ func (s *MyAPIFSCacheSuite) TestHeadOnBucket(c *C) {
 	c.Assert(response.StatusCode, Equals, http.StatusOK)
 }
 
-func (s *MyAPIFSCacheSuite) TestXMLNameNotInBucketListJson(c *C) {
+func (s *MyAPISuite) TestXMLNameNotInBucketListJson(c *C) {
 	request, err := s.newRequest("GET", testAPIFSCacheServer.URL+"/", 0, nil)
 	c.Assert(err, IsNil)
 	request.Header.Add("Accept", "application/json")
@@ -766,7 +779,7 @@ func (s *MyAPIFSCacheSuite) TestXMLNameNotInBucketListJson(c *C) {
 	c.Assert(strings.Contains(string(byteResults), "XML"), Equals, false)
 }
 
-func (s *MyAPIFSCacheSuite) TestXMLNameNotInObjectListJson(c *C) {
+func (s *MyAPISuite) TestXMLNameNotInObjectListJson(c *C) {
 	request, err := s.newRequest("PUT", testAPIFSCacheServer.URL+"/xmlnamenotinobjectlistjson", 0, nil)
 	c.Assert(err, IsNil)
 	request.Header.Add("Accept", "application/json")
@@ -790,7 +803,7 @@ func (s *MyAPIFSCacheSuite) TestXMLNameNotInObjectListJson(c *C) {
 	c.Assert(strings.Contains(string(byteResults), "XML"), Equals, false)
 }
 
-func (s *MyAPIFSCacheSuite) TestContentTypePersists(c *C) {
+func (s *MyAPISuite) TestContentTypePersists(c *C) {
 	request, err := s.newRequest("PUT", testAPIFSCacheServer.URL+"/contenttype-persists", 0, nil)
 	c.Assert(err, IsNil)
 
@@ -850,7 +863,7 @@ func (s *MyAPIFSCacheSuite) TestContentTypePersists(c *C) {
 	c.Assert(response.Header.Get("Content-Type"), Equals, "application/octet-stream")
 }
 
-func (s *MyAPIFSCacheSuite) TestPartialContent(c *C) {
+func (s *MyAPISuite) TestPartialContent(c *C) {
 	request, err := s.newRequest("PUT", testAPIFSCacheServer.URL+"/partial-content", 0, nil)
 	c.Assert(err, IsNil)
 
@@ -868,7 +881,7 @@ func (s *MyAPIFSCacheSuite) TestPartialContent(c *C) {
 	c.Assert(err, IsNil)
 	c.Assert(response.StatusCode, Equals, http.StatusOK)
 
-	// prepare request
+	// Prepare request
 	request, err = s.newRequest("GET", testAPIFSCacheServer.URL+"/partial-content/bar", 0, nil)
 	c.Assert(err, IsNil)
 	request.Header.Add("Range", "bytes=6-7")
@@ -883,7 +896,7 @@ func (s *MyAPIFSCacheSuite) TestPartialContent(c *C) {
 	c.Assert(string(partialObject), Equals, "Wo")
 }
 
-func (s *MyAPIFSCacheSuite) TestListObjectsHandlerErrors(c *C) {
+func (s *MyAPISuite) TestListObjectsHandlerErrors(c *C) {
 	request, err := s.newRequest("GET", testAPIFSCacheServer.URL+"/objecthandlererrors-.", 0, nil)
 	c.Assert(err, IsNil)
 
@@ -916,7 +929,7 @@ func (s *MyAPIFSCacheSuite) TestListObjectsHandlerErrors(c *C) {
 	verifyError(c, response, "InvalidArgument", "Argument maxKeys must be an integer between 0 and 2147483647.", http.StatusBadRequest)
 }
 
-func (s *MyAPIFSCacheSuite) TestPutBucketErrors(c *C) {
+func (s *MyAPISuite) TestPutBucketErrors(c *C) {
 	request, err := s.newRequest("PUT", testAPIFSCacheServer.URL+"/putbucket-.", 0, nil)
 	c.Assert(err, IsNil)
 
@@ -948,7 +961,7 @@ func (s *MyAPIFSCacheSuite) TestPutBucketErrors(c *C) {
 	verifyError(c, response, "NotImplemented", "A header you provided implies functionality that is not implemented.", http.StatusNotImplemented)
 }
 
-func (s *MyAPIFSCacheSuite) TestGetObjectErrors(c *C) {
+func (s *MyAPISuite) TestGetObjectErrors(c *C) {
 	request, err := s.newRequest("GET", testAPIFSCacheServer.URL+"/getobjecterrors", 0, nil)
 	c.Assert(err, IsNil)
 
@@ -982,7 +995,7 @@ func (s *MyAPIFSCacheSuite) TestGetObjectErrors(c *C) {
 
 }
 
-func (s *MyAPIFSCacheSuite) TestGetObjectRangeErrors(c *C) {
+func (s *MyAPISuite) TestGetObjectRangeErrors(c *C) {
 	request, err := s.newRequest("PUT", testAPIFSCacheServer.URL+"/getobjectrangeerrors", 0, nil)
 	c.Assert(err, IsNil)
 
@@ -1010,7 +1023,7 @@ func (s *MyAPIFSCacheSuite) TestGetObjectRangeErrors(c *C) {
 	verifyError(c, response, "InvalidRange", "The requested range cannot be satisfied.", http.StatusRequestedRangeNotSatisfiable)
 }
 
-func (s *MyAPIFSCacheSuite) TestObjectMultipartAbort(c *C) {
+func (s *MyAPISuite) TestObjectMultipartAbort(c *C) {
 	request, err := s.newRequest("PUT", testAPIFSCacheServer.URL+"/objectmultipartabort", 0, nil)
 	c.Assert(err, IsNil)
 
@@ -1057,7 +1070,7 @@ func (s *MyAPIFSCacheSuite) TestObjectMultipartAbort(c *C) {
 	c.Assert(response3.StatusCode, Equals, http.StatusNoContent)
 }
 
-func (s *MyAPIFSCacheSuite) TestBucketMultipartList(c *C) {
+func (s *MyAPISuite) TestBucketMultipartList(c *C) {
 	request, err := s.newRequest("PUT", testAPIFSCacheServer.URL+"/bucketmultipartlist", 0, nil)
 	c.Assert(err, IsNil)
 
@@ -1070,6 +1083,7 @@ func (s *MyAPIFSCacheSuite) TestBucketMultipartList(c *C) {
 	c.Assert(err, IsNil)
 
 	response, err = client.Do(request)
+	c.Assert(err, IsNil)
 	c.Assert(response.StatusCode, Equals, http.StatusOK)
 
 	decoder := xml.NewDecoder(response.Body)
@@ -1145,7 +1159,7 @@ func (s *MyAPIFSCacheSuite) TestBucketMultipartList(c *C) {
 	c.Assert(newResponse3.Bucket, Equals, "bucketmultipartlist")
 }
 
-func (s *MyAPIFSCacheSuite) TestValidateObjectMultipartUploadID(c *C) {
+func (s *MyAPISuite) TestValidateObjectMultipartUploadID(c *C) {
 	request, err := s.newRequest("PUT", testAPIFSCacheServer.URL+"/objectmultipartlist-uploadid", 0, nil)
 	c.Assert(err, IsNil)
 
@@ -1168,7 +1182,7 @@ func (s *MyAPIFSCacheSuite) TestValidateObjectMultipartUploadID(c *C) {
 	c.Assert(len(newResponse.UploadID) > 0, Equals, true)
 }
 
-func (s *MyAPIFSCacheSuite) TestObjectMultipartList(c *C) {
+func (s *MyAPISuite) TestObjectMultipartList(c *C) {
 	request, err := s.newRequest("PUT", testAPIFSCacheServer.URL+"/objectmultipartlist", 0, nil)
 	c.Assert(err, IsNil)
 
@@ -1222,7 +1236,7 @@ func (s *MyAPIFSCacheSuite) TestObjectMultipartList(c *C) {
 	verifyError(c, response4, "InvalidArgument", "Argument maxParts must be an integer between 1 and 10000.", http.StatusBadRequest)
 }
 
-func (s *MyAPIFSCacheSuite) TestObjectMultipart(c *C) {
+func (s *MyAPISuite) TestObjectMultipart(c *C) {
 	request, err := s.newRequest("PUT", testAPIFSCacheServer.URL+"/objectmultiparts", 0, nil)
 	c.Assert(err, IsNil)
 
@@ -1272,8 +1286,8 @@ func (s *MyAPIFSCacheSuite) TestObjectMultipart(c *C) {
 	c.Assert(response2.StatusCode, Equals, http.StatusOK)
 
 	// Complete multipart upload
-	completeUploads := &fs.CompleteMultipartUpload{
-		Part: []fs.CompletePart{
+	completeUploads := &completeMultipartUpload{
+		Parts: []completePart{
 			{
 				PartNumber: 1,
 				ETag:       response1.Header.Get("ETag"),

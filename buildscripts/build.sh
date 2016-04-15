@@ -23,13 +23,12 @@ _init() {
     fi
 
     # List of supported architectures
-    SUPPORTED_OSARCH='linux/386 linux/amd64 linux/arm windows/386 windows/amd64 darwin/amd64'
+    SUPPORTED_OSARCH='linux/386 linux/amd64 linux/arm windows/386 windows/amd64 darwin/amd64 freebsd/amd64'
 
     ## System binaries
-    CP="/bin/cp"
-    SHASUM="/usr/bin/shasum"
-    GZIP="/usr/bin/gzip"
-    ZIP="/usr/bin/zip"
+    CP=`which cp`
+    SHASUM=`which shasum`
+    SED=`which sed`
 }
 
 go_build() {
@@ -46,30 +45,20 @@ go_build() {
     release_real_bin="$release_str/$os-$arch/$(basename $package)"
     # Release shasum name
     release_shasum="$release_str/$os-$arch/$(basename $package).shasum"
-    # Release zip file.
-    release_real_zip="$release_str/$os-$arch/$(basename $package).zip"
-    release_real_gz="$release_str/$os-$arch/$(basename $package).gz"
 
     # Go build to build the binary.
     GOOS=$os GOARCH=$arch go build --ldflags "${LDFLAGS}" -o $release_bin
 
     # Create copy
-    $CP -p $release_bin $release_real_bin
+    if [ $os == "windows" ]; then
+        $CP -p $release_bin ${release_real_bin}.exe
+    else
+        $CP -p $release_bin $release_real_bin
+    fi
 
     # Calculate shasum
-    $SHASUM $release_bin > $release_shasum
-
-    # Create a compressed file.
-    if [ $os == "windows" ]; then
-        $ZIP -r $release_real_zip $release_real_bin
-    elif [ $os == "darwin" ]; then
-        $ZIP -r $release_real_zip $release_real_bin
-    elif [ $os == "linux" ]; then
-        $GZIP -c $release_real_bin > $release_real_gz
-    else
-        echo "$os operating system is not supported."
-        exit 1
-    fi
+    shasum_str=$(${SHASUM} ${release_bin})
+    echo ${shasum_str} | $SED "s/$release_str\/$os-$arch\///g" > $release_shasum
 }
 
 main() {
