@@ -17,6 +17,7 @@
 package main
 
 import (
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/xml"
 	"fmt"
@@ -27,12 +28,10 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
-	fastSha256 "github.com/minio/minio/pkg/crypto/sha256"
-
 	mux "github.com/gorilla/mux"
-	"github.com/minio/minio/pkg/probe"
 )
 
 // supportedGetReqParams - supported request parameters for GET presigned request.
@@ -66,7 +65,6 @@ func errAllowableObjectNotFound(bucket string, r *http.Request) APIErrorCode {
 			return ErrAccessDenied
 		}
 	}
-
 	return ErrNoSuchKey
 }
 
@@ -74,7 +72,7 @@ func errAllowableObjectNotFound(bucket string, r *http.Request) APIErrorCode {
 // ----------
 // This implementation of the GET operation retrieves object. To use GET,
 // you must have READ access to the object.
-func (api objectStorageAPI) GetObjectHandler(w http.ResponseWriter, r *http.Request) {
+func (api objectAPIHandlers) GetObjectHandler(w http.ResponseWriter, r *http.Request) {
 	var object, bucket string
 	vars := mux.Vars(r)
 	bucket = vars["bucket"]
@@ -97,27 +95,20 @@ func (api objectStorageAPI) GetObjectHandler(w http.ResponseWriter, r *http.Requ
 			return
 		}
 	}
-
+	// Fetch object stat info.
 	objInfo, err := api.ObjectAPI.GetObjectInfo(bucket, object)
 	if err != nil {
-		switch err.ToGoError().(type) {
-		case BucketNameInvalid:
-			writeErrorResponse(w, r, ErrInvalidBucketName, r.URL.Path)
-		case BucketNotFound:
-			writeErrorResponse(w, r, ErrNoSuchBucket, r.URL.Path)
-		case ObjectNotFound:
-			writeErrorResponse(w, r, errAllowableObjectNotFound(bucket, r), r.URL.Path)
-		case ObjectNameInvalid:
-			writeErrorResponse(w, r, ErrNoSuchKey, r.URL.Path)
-		default:
-			errorIf(err.Trace(), "GetObjectInfo failed.", nil)
-			writeErrorResponse(w, r, ErrInternalError, r.URL.Path)
+		errorIf(err, "Unable to fetch object info.")
+		apiErr := toAPIErrorCode(err)
+		if apiErr == ErrNoSuchKey {
+			apiErr = errAllowableObjectNotFound(bucket, r)
 		}
+		writeErrorResponse(w, r, apiErr, r.URL.Path)
 		return
 	}
 
 	// Verify 'If-Modified-Since' and 'If-Unmodified-Since'.
-	lastModified := objInfo.ModifiedTime
+	lastModified := objInfo.ModTime
 	if checkLastModified(w, r, lastModified) {
 		return
 	}
@@ -133,34 +124,22 @@ func (api objectStorageAPI) GetObjectHandler(w http.ResponseWriter, r *http.Requ
 		return
 	}
 
-	// Get the object.
-	startOffset := hrange.start
-	readCloser, err := api.ObjectAPI.GetObject(bucket, object, startOffset)
-	if err != nil {
-		errorIf(err.Trace(), "GetObject failed.", nil)
-		writeErrorResponse(w, r, ErrInternalError, r.URL.Path)
-		return
-	}
-	defer readCloser.Close() // Close after this handler returns.
-
 	// Set standard object headers.
 	setObjectHeaders(w, objInfo, hrange)
 
 	// Set any additional requested response headers.
 	setGetRespHeaders(w, r.URL.Query())
 
-	if hrange.length > 0 {
-		if _, e := io.CopyN(w, readCloser, hrange.length); e != nil {
-			errorIf(probe.NewError(e), "Writing to client failed", nil)
-			// Do not send error response here, since client could have died.
-			return
-		}
-	} else {
-		if _, e := io.Copy(w, readCloser); e != nil {
-			errorIf(probe.NewError(e), "Writing to client failed", nil)
-			// Do not send error response here, since client could have died.
-			return
-		}
+	// Get the object.
+	startOffset := hrange.start
+	length := hrange.length
+	if length == 0 {
+		length = objInfo.Size - startOffset
+	}
+	if err := api.ObjectAPI.GetObject(bucket, object, startOffset, length, w); err != nil {
+		errorIf(err, "Writing to client failed.")
+		// Do not send error response here, client would have already died.
+		return
 	}
 }
 
@@ -261,7 +240,7 @@ func checkETag(w http.ResponseWriter, r *http.Request) bool {
 // HeadObjectHandler - HEAD Object
 // -----------
 // The HEAD operation retrieves metadata from an object without returning the object itself.
-func (api objectStorageAPI) HeadObjectHandler(w http.ResponseWriter, r *http.Request) {
+func (api objectAPIHandlers) HeadObjectHandler(w http.ResponseWriter, r *http.Request) {
 	var object, bucket string
 	vars := mux.Vars(r)
 	bucket = vars["bucket"]
@@ -287,24 +266,17 @@ func (api objectStorageAPI) HeadObjectHandler(w http.ResponseWriter, r *http.Req
 
 	objInfo, err := api.ObjectAPI.GetObjectInfo(bucket, object)
 	if err != nil {
-		errorIf(err.Trace(bucket, object), "GetObjectInfo failed.", nil)
-		switch err.ToGoError().(type) {
-		case BucketNameInvalid:
-			writeErrorResponse(w, r, ErrInvalidBucketName, r.URL.Path)
-		case BucketNotFound:
-			writeErrorResponse(w, r, ErrNoSuchBucket, r.URL.Path)
-		case ObjectNotFound:
-			writeErrorResponse(w, r, errAllowableObjectNotFound(bucket, r), r.URL.Path)
-		case ObjectNameInvalid:
-			writeErrorResponse(w, r, ErrNoSuchKey, r.URL.Path)
-		default:
-			writeErrorResponse(w, r, ErrInternalError, r.URL.Path)
+		errorIf(err, "Unable to fetch object info.")
+		apiErr := toAPIErrorCode(err)
+		if apiErr == ErrNoSuchKey {
+			apiErr = errAllowableObjectNotFound(bucket, r)
 		}
+		writeErrorResponse(w, r, apiErr, r.URL.Path)
 		return
 	}
 
 	// Verify 'If-Modified-Since' and 'If-Unmodified-Since'.
-	lastModified := objInfo.ModifiedTime
+	lastModified := objInfo.ModTime
 	if checkLastModified(w, r, lastModified) {
 		return
 	}
@@ -325,7 +297,7 @@ func (api objectStorageAPI) HeadObjectHandler(w http.ResponseWriter, r *http.Req
 // ----------
 // This implementation of the PUT operation adds an object to a bucket
 // while reading the object from another source.
-func (api objectStorageAPI) CopyObjectHandler(w http.ResponseWriter, r *http.Request) {
+func (api objectAPIHandlers) CopyObjectHandler(w http.ResponseWriter, r *http.Request) {
 	vars := mux.Vars(r)
 	bucket := vars["bucket"]
 	object := vars["object"]
@@ -380,26 +352,15 @@ func (api objectStorageAPI) CopyObjectHandler(w http.ResponseWriter, r *http.Req
 
 	objInfo, err := api.ObjectAPI.GetObjectInfo(sourceBucket, sourceObject)
 	if err != nil {
-		errorIf(err.Trace(), "GetObjectInfo failed.", nil)
-		switch err.ToGoError().(type) {
-		case BucketNameInvalid:
-			writeErrorResponse(w, r, ErrInvalidBucketName, objectSource)
-		case BucketNotFound:
-			writeErrorResponse(w, r, ErrNoSuchBucket, objectSource)
-		case ObjectNotFound:
-			writeErrorResponse(w, r, ErrNoSuchKey, objectSource)
-		case ObjectNameInvalid:
-			writeErrorResponse(w, r, ErrNoSuchKey, objectSource)
-		default:
-			writeErrorResponse(w, r, ErrInternalError, objectSource)
-		}
+		errorIf(err, "Unable to fetch object info.")
+		writeErrorResponse(w, r, toAPIErrorCode(err), objectSource)
 		return
 	}
 	// Verify before writing.
 
 	// Verify x-amz-copy-source-if-modified-since and
 	// x-amz-copy-source-if-unmodified-since.
-	lastModified := objInfo.ModifiedTime
+	lastModified := objInfo.ModTime
 	if checkCopySourceLastModified(w, r, lastModified) {
 		return
 	}
@@ -416,69 +377,53 @@ func (api objectStorageAPI) CopyObjectHandler(w http.ResponseWriter, r *http.Req
 		return
 	}
 
-	var md5Bytes []byte
-	if objInfo.MD5Sum != "" {
-		var e error
-		md5Bytes, e = hex.DecodeString(objInfo.MD5Sum)
-		if e != nil {
-			errorIf(probe.NewError(e), "Decoding md5 failed.", nil)
-			writeErrorResponse(w, r, ErrInvalidDigest, r.URL.Path)
+	pipeReader, pipeWriter := io.Pipe()
+	go func() {
+		startOffset := int64(0) // Read the whole file.
+		// Get the object.
+		gErr := api.ObjectAPI.GetObject(sourceBucket, sourceObject, startOffset, objInfo.Size, pipeWriter)
+		if gErr != nil {
+			errorIf(gErr, "Unable to read an object.")
+			pipeWriter.CloseWithError(gErr)
 			return
 		}
-	}
+		pipeWriter.Close() // Close.
+	}()
 
-	startOffset := int64(0) // Read the whole file.
-	// Get the object.
-	readCloser, getErr := api.ObjectAPI.GetObject(sourceBucket, sourceObject, startOffset)
-	if getErr != nil {
-		errorIf(getErr.Trace(sourceBucket, sourceObject), "Reading "+objectSource+" failed.", nil)
-		switch err.ToGoError().(type) {
-		case BucketNotFound:
-			writeErrorResponse(w, r, ErrNoSuchBucket, objectSource)
-		case ObjectNotFound:
-			writeErrorResponse(w, r, ErrNoSuchKey, objectSource)
-		default:
-			writeErrorResponse(w, r, ErrInternalError, objectSource)
-		}
-		return
-	}
 	// Size of object.
 	size := objInfo.Size
 
 	// Save metadata.
 	metadata := make(map[string]string)
-	metadata["md5Sum"] = hex.EncodeToString(md5Bytes)
+	// Save other metadata if available.
+	metadata["content-type"] = objInfo.ContentType
+	metadata["content-encoding"] = objInfo.ContentEncoding
+	// Do not set `md5sum` as CopyObject will not keep the
+	// same md5sum as the source.
 
 	// Create the object.
-	objInfo, err = api.ObjectAPI.PutObject(bucket, object, size, readCloser, metadata)
+	md5Sum, err := api.ObjectAPI.PutObject(bucket, object, size, pipeReader, metadata)
 	if err != nil {
-		errorIf(err.Trace(), "PutObject failed.", nil)
-		switch err.ToGoError().(type) {
-		case RootPathFull:
-			writeErrorResponse(w, r, ErrRootPathFull, r.URL.Path)
-		case BucketNotFound:
-			writeErrorResponse(w, r, ErrNoSuchBucket, r.URL.Path)
-		case BucketNameInvalid:
-			writeErrorResponse(w, r, ErrInvalidBucketName, r.URL.Path)
-		case BadDigest:
-			writeErrorResponse(w, r, ErrBadDigest, r.URL.Path)
-		case IncompleteBody:
-			writeErrorResponse(w, r, ErrIncompleteBody, r.URL.Path)
-		case ObjectExistsAsPrefix:
-			writeErrorResponse(w, r, ErrObjectExistsAsPrefix, r.URL.Path)
-		default:
-			writeErrorResponse(w, r, ErrInternalError, r.URL.Path)
-		}
+		errorIf(err, "Unable to create an object.")
+		writeErrorResponse(w, r, toAPIErrorCode(err), r.URL.Path)
 		return
 	}
-	response := generateCopyObjectResponse(objInfo.MD5Sum, objInfo.ModifiedTime)
+
+	objInfo, err = api.ObjectAPI.GetObjectInfo(bucket, object)
+	if err != nil {
+		errorIf(err, "Unable to fetch object info.")
+		writeErrorResponse(w, r, toAPIErrorCode(err), r.URL.Path)
+		return
+	}
+
+	response := generateCopyObjectResponse(md5Sum, objInfo.ModTime)
 	encodedSuccessResponse := encodeResponse(response)
 	// write headers
 	setCommonHeaders(w)
 	// write success response.
 	writeSuccessResponse(w, encodedSuccessResponse)
 	// Explicitly close the reader, to avoid fd leaks.
-	readCloser.Close()
+	pipeReader.Close()
 }
 
 // checkCopySource implements x-amz-copy-source-if-modified-since and
@@ -576,7 +521,7 @@ func checkCopySourceETag(w http.ResponseWriter, r *http.Request) bool {
 // PutObjectHandler - PUT Object
 // ----------
 // This implementation of the PUT operation adds an object to a bucket.
-func (api objectStorageAPI) PutObjectHandler(w http.ResponseWriter, r *http.Request) {
+func (api objectAPIHandlers) PutObjectHandler(w http.ResponseWriter, r *http.Request) {
 	// If the matching failed, it means that the X-Amz-Copy-Source was
 	// wrong, fail right here.
 	if _, ok := r.Header["X-Amz-Copy-Source"]; ok {
@@ -590,7 +535,7 @@ func (api objectStorageAPI) PutObjectHandler(w http.ResponseWriter, r *http.Requ
 	// Get Content-Md5 sent by client and verify if valid
 	md5Bytes, err := checkValidMD5(r.Header.Get("Content-Md5"))
 	if err != nil {
-		errorIf(err.Trace(r.Header.Get("Content-Md5")), "Decoding md5 failed.", nil)
+		errorIf(err, "Unable to validate content-md5 format.")
 		writeErrorResponse(w, r, ErrInvalidDigest, r.URL.Path)
 		return
 	}
@@ -606,7 +551,23 @@ func (api objectStorageAPI) PutObjectHandler(w http.ResponseWriter, r *http.Requ
 		return
 	}
 
-	var objInfo ObjectInfo
+	// Save metadata.
+	metadata := make(map[string]string)
+	// Make sure we hex encode md5sum here.
+	metadata["md5Sum"] = hex.EncodeToString(md5Bytes)
+	// Save other metadata if available.
+	metadata["content-type"] = r.Header.Get("Content-Type")
+	metadata["content-encoding"] = r.Header.Get("Content-Encoding")
+	for key := range r.Header {
+		cKey := http.CanonicalHeaderKey(key)
+		if strings.HasPrefix(cKey, "x-amz-meta-") {
+			metadata[cKey] = r.Header.Get(cKey)
+		} else if strings.HasPrefix(key, "x-minio-meta-") {
+			metadata[cKey] = r.Header.Get(cKey)
+		}
+	}
+
+	var md5Sum string
 	switch getRequestAuthType(r) {
 	default:
 		// For all unknown auth types return error.
@@ -619,18 +580,24 @@ func (api objectStorageAPI) PutObjectHandler(w http.ResponseWriter, r *http.Requ
 			return
 		}
 		// Create anonymous object.
-		objInfo, err = api.ObjectAPI.PutObject(bucket, object, size, r.Body, nil)
+		md5Sum, err = api.ObjectAPI.PutObject(bucket, object, size, r.Body, metadata)
 	case authTypePresigned, authTypeSigned:
 		// Initialize a pipe for data pipe line.
 		reader, writer := io.Pipe()
-
+		var wg = &sync.WaitGroup{}
 		// Start writing in a routine.
+		wg.Add(1)
 		go func() {
-			shaWriter := fastSha256.New()
+			defer wg.Done()
+			shaWriter := sha256.New()
 			multiWriter := io.MultiWriter(shaWriter, writer)
-			if _, e := io.CopyN(multiWriter, r.Body, size); e != nil {
-				errorIf(probe.NewError(e), "Unable to read HTTP body.", nil)
-				writer.CloseWithError(e)
+			if _, wErr := io.CopyN(multiWriter, r.Body, size); wErr != nil {
+				// Pipe closed.
+				if wErr == io.ErrClosedPipe {
+					return
+				}
+				errorIf(wErr, "Unable to read from HTTP body.")
+				writer.CloseWithError(wErr)
 				return
 			}
 			shaPayload := shaWriter.Sum(nil)
@@ -641,61 +608,41 @@ func (api objectStorageAPI) PutObjectHandler(w http.ResponseWriter, r *http.Requ
 			} else if isRequestPresignedSignatureV4(r) {
 				s3Error = doesPresignedSignatureMatch(hex.EncodeToString(shaPayload), r, validateRegion)
 			}
+			var sErr error
 			if s3Error != ErrNone {
 				if s3Error == ErrSignatureDoesNotMatch {
-					writer.CloseWithError(errSignatureMismatch)
-					return
+					sErr = errSignatureMismatch
+				} else {
+					sErr = fmt.Errorf("%v", getAPIError(s3Error))
 				}
-				writer.CloseWithError(fmt.Errorf("%v", getAPIError(s3Error)))
+				writer.CloseWithError(sErr)
 				return
 			}
-			// Close the writer.
 			writer.Close()
 		}()
 
-		// Save metadata.
-		metadata := make(map[string]string)
-		// Make sure we hex encode here.
-		metadata["md5"] = hex.EncodeToString(md5Bytes)
 		// Create object.
-		objInfo, err = api.ObjectAPI.PutObject(bucket, object, size, reader, metadata)
+		md5Sum, err = api.ObjectAPI.PutObject(bucket, object, size, reader, metadata)
+		// Close the pipe.
+		reader.Close()
+		// Wait for all the routines to finish.
+		wg.Wait()
 	}
 	if err != nil {
-		errorIf(err.Trace(), "PutObject failed.", nil)
-		e := err.ToGoError()
-		// Verify if the underlying error is signature mismatch.
-		if e == errSignatureMismatch {
-			writeErrorResponse(w, r, ErrSignatureDoesNotMatch, r.URL.Path)
-			return
-		}
-		switch e.(type) {
-		case RootPathFull:
-			writeErrorResponse(w, r, ErrRootPathFull, r.URL.Path)
-		case BucketNotFound:
-			writeErrorResponse(w, r, ErrNoSuchBucket, r.URL.Path)
-		case BucketNameInvalid:
-			writeErrorResponse(w, r, ErrInvalidBucketName, r.URL.Path)
-		case BadDigest:
-			writeErrorResponse(w, r, ErrBadDigest, r.URL.Path)
-		case IncompleteBody:
-			writeErrorResponse(w, r, ErrIncompleteBody, r.URL.Path)
-		case ObjectExistsAsPrefix:
-			writeErrorResponse(w, r, ErrObjectExistsAsPrefix, r.URL.Path)
-		default:
-			writeErrorResponse(w, r, ErrInternalError, r.URL.Path)
-		}
+		errorIf(err, "Unable to create an object.")
+		writeErrorResponse(w, r, toAPIErrorCode(err), r.URL.Path)
 		return
 	}
-	if objInfo.MD5Sum != "" {
-		w.Header().Set("ETag", "\""+objInfo.MD5Sum+"\"")
+	if md5Sum != "" {
+		w.Header().Set("ETag", "\""+md5Sum+"\"")
 	}
 	writeSuccessResponse(w, nil)
 }
 
-/// Multipart objectStorageAPI
+/// Multipart objectAPIHandlers
 
 // NewMultipartUploadHandler - New multipart upload
-func (api objectStorageAPI) NewMultipartUploadHandler(w http.ResponseWriter, r *http.Request) {
+func (api objectAPIHandlers) NewMultipartUploadHandler(w http.ResponseWriter, r *http.Request) {
 	var object, bucket string
 	vars := mux.Vars(r)
 	bucket = vars["bucket"]
@@ -719,23 +666,24 @@ func (api objectStorageAPI) NewMultipartUploadHandler(w http.ResponseWriter, r *
 		}
 	}
 
-	uploadID, err := api.ObjectAPI.NewMultipartUpload(bucket, object)
-	if err != nil {
-		errorIf(err.Trace(), "NewMultipartUpload failed.", nil)
-		switch err.ToGoError().(type) {
-		case RootPathFull:
-			writeErrorResponse(w, r, ErrRootPathFull, r.URL.Path)
-		case BucketNameInvalid:
-			writeErrorResponse(w, r, ErrInvalidBucketName, r.URL.Path)
-		case BucketNotFound:
-			writeErrorResponse(w, r, ErrNoSuchBucket, r.URL.Path)
-		case ObjectNotFound:
-			writeErrorResponse(w, r, ErrNoSuchKey, r.URL.Path)
-		case ObjectNameInvalid:
-			writeErrorResponse(w, r, ErrNoSuchKey, r.URL.Path)
-		default:
-			writeErrorResponse(w, r, ErrInternalError, r.URL.Path)
+	// Save metadata.
+	metadata := make(map[string]string)
+	// Save other metadata if available.
+	metadata["content-type"] = r.Header.Get("Content-Type")
+	metadata["content-encoding"] = r.Header.Get("Content-Encoding")
+	for key := range r.Header {
+		cKey := http.CanonicalHeaderKey(key)
+		if strings.HasPrefix(cKey, "x-amz-meta-") {
+			metadata[cKey] = r.Header.Get(cKey)
+		} else if strings.HasPrefix(key, "x-minio-meta-") {
+			metadata[cKey] = r.Header.Get(cKey)
 		}
+	}
+
+	uploadID, err := api.ObjectAPI.NewMultipartUpload(bucket, object, metadata)
+	if err != nil {
+		errorIf(err, "Unable to initiate new multipart upload id.")
+		writeErrorResponse(w, r, toAPIErrorCode(err), r.URL.Path)
 		return
 	}
 
@@ -748,7 +696,7 @@ func (api objectStorageAPI) NewMultipartUploadHandler(w http.ResponseWriter, r *
 }
 
 // PutObjectPartHandler - Upload part
-func (api objectStorageAPI) PutObjectPartHandler(w http.ResponseWriter, r *http.Request) {
+func (api objectAPIHandlers) PutObjectPartHandler(w http.ResponseWriter, r *http.Request) {
 	vars := mux.Vars(r)
 	bucket := vars["bucket"]
 	object := vars["object"]
@@ -756,7 +704,6 @@ func (api objectStorageAPI) PutObjectPartHandler(w http.ResponseWriter, r *http.
 	// get Content-Md5 sent by client and verify if valid
 	md5Bytes, err := checkValidMD5(r.Header.Get("Content-Md5"))
 	if err != nil {
-		errorIf(err.Trace(r.Header.Get("Content-Md5")), "Decoding md5 failed.", nil)
 		writeErrorResponse(w, r, ErrInvalidDigest, r.URL.Path)
 		return
 	}
@@ -777,9 +724,15 @@ func (api objectStorageAPI) PutObjectPartHandler(w http.ResponseWriter, r *http.
 	uploadID := r.URL.Query().Get("uploadId")
 	partIDString := r.URL.Query().Get("partNumber")
 
-	partID, e := strconv.Atoi(partIDString)
-	if e != nil {
+	partID, err := strconv.Atoi(partIDString)
+	if err != nil {
 		writeErrorResponse(w, r, ErrInvalidPart, r.URL.Path)
+		return
+	}
+
+	// check partID with maximum part ID for multipart objects
+	if isMaxPartID(partID) {
+		writeErrorResponse(w, r, ErrInvalidMaxParts, r.URL.Path)
 		return
 	}
 
@@ -797,22 +750,29 @@ func (api objectStorageAPI) PutObjectPartHandler(w http.ResponseWriter, r *http.
 		}
 		// No need to verify signature, anonymous request access is
 		// already allowed.
-		partMD5, err = api.ObjectAPI.PutObjectPart(bucket, object, uploadID, partID, size, r.Body, hex.EncodeToString(md5Bytes))
+		hexMD5 := hex.EncodeToString(md5Bytes)
+		partMD5, err = api.ObjectAPI.PutObjectPart(bucket, object, uploadID, partID, size, r.Body, hexMD5)
 	case authTypePresigned, authTypeSigned:
-		validateRegion := true // Validate region.
 		// Initialize a pipe for data pipe line.
 		reader, writer := io.Pipe()
-
+		var wg = &sync.WaitGroup{}
 		// Start writing in a routine.
+		wg.Add(1)
 		go func() {
-			shaWriter := fastSha256.New()
+			defer wg.Done()
+			shaWriter := sha256.New()
 			multiWriter := io.MultiWriter(shaWriter, writer)
-			if _, e := io.CopyN(multiWriter, r.Body, size); e != nil {
-				errorIf(probe.NewError(e), "Unable to read HTTP body.", nil)
-				writer.CloseWithError(e)
+			if _, wErr := io.CopyN(multiWriter, r.Body, size); wErr != nil {
+				// Pipe closed, just ignore it.
+				if wErr == io.ErrClosedPipe {
+					return
+				}
+				errorIf(wErr, "Unable to read from HTTP request body.")
+				writer.CloseWithError(wErr)
 				return
 			}
 			shaPayload := shaWriter.Sum(nil)
+			validateRegion := true // Validate region.
 			var s3Error APIErrorCode
 			if isRequestSignatureV4(r) {
 				s3Error = doesSignatureMatch(hex.EncodeToString(shaPayload), r, validateRegion)
@@ -821,37 +781,27 @@ func (api objectStorageAPI) PutObjectPartHandler(w http.ResponseWriter, r *http.
 			}
 			if s3Error != ErrNone {
 				if s3Error == ErrSignatureDoesNotMatch {
-					writer.CloseWithError(errSignatureMismatch)
-					return
+					err = errSignatureMismatch
+				} else {
+					err = fmt.Errorf("%v", getAPIError(s3Error))
 				}
-				writer.CloseWithError(fmt.Errorf("%v", getAPIError(s3Error)))
+				writer.CloseWithError(err)
 				return
 			}
 			// Close the writer.
 			writer.Close()
 		}()
-		partMD5, err = api.ObjectAPI.PutObjectPart(bucket, object, uploadID, partID, size, reader, hex.EncodeToString(md5Bytes))
+		md5SumHex := hex.EncodeToString(md5Bytes)
+		partMD5, err = api.ObjectAPI.PutObjectPart(bucket, object, uploadID, partID, size, reader, md5SumHex)
+		// Close the pipe.
+		reader.Close()
+		// Wait for all the routines to finish.
+		wg.Wait()
 	}
 	if err != nil {
-		errorIf(err.Trace(), "PutObjectPart failed.", nil)
-		e := err.ToGoError()
+		errorIf(err, "Unable to create object part.")
 		// Verify if the underlying error is signature mismatch.
-		if e == errSignatureMismatch {
-			writeErrorResponse(w, r, ErrSignatureDoesNotMatch, r.URL.Path)
-			return
-		}
-		switch e.(type) {
-		case RootPathFull:
-			writeErrorResponse(w, r, ErrRootPathFull, r.URL.Path)
-		case InvalidUploadID:
-			writeErrorResponse(w, r, ErrNoSuchUpload, r.URL.Path)
-		case BadDigest:
-			writeErrorResponse(w, r, ErrBadDigest, r.URL.Path)
-		case IncompleteBody:
-			writeErrorResponse(w, r, ErrIncompleteBody, r.URL.Path)
-		default:
-			writeErrorResponse(w, r, ErrInternalError, r.URL.Path)
-		}
+		writeErrorResponse(w, r, toAPIErrorCode(err), r.URL.Path)
 		return
 	}
 	if partMD5 != "" {
@@ -861,7 +811,7 @@ func (api objectStorageAPI) PutObjectPartHandler(w http.ResponseWriter, r *http.
 }
 
 // AbortMultipartUploadHandler - Abort multipart upload
-func (api objectStorageAPI) AbortMultipartUploadHandler(w http.ResponseWriter, r *http.Request) {
+func (api objectAPIHandlers) AbortMultipartUploadHandler(w http.ResponseWriter, r *http.Request) {
 	vars := mux.Vars(r)
 	bucket := vars["bucket"]
 	object := vars["object"]
@@ -885,30 +835,16 @@ func (api objectStorageAPI) AbortMultipartUploadHandler(w http.ResponseWriter, r
 	}
 
 	uploadID, _, _, _ := getObjectResources(r.URL.Query())
-	err := api.ObjectAPI.AbortMultipartUpload(bucket, object, uploadID)
-	if err != nil {
-		errorIf(err.Trace(), "AbortMutlipartUpload failed.", nil)
-		switch err.ToGoError().(type) {
-		case BucketNameInvalid:
-			writeErrorResponse(w, r, ErrInvalidBucketName, r.URL.Path)
-		case BucketNotFound:
-			writeErrorResponse(w, r, ErrNoSuchBucket, r.URL.Path)
-		case ObjectNotFound:
-			writeErrorResponse(w, r, ErrNoSuchKey, r.URL.Path)
-		case ObjectNameInvalid:
-			writeErrorResponse(w, r, ErrNoSuchKey, r.URL.Path)
-		case InvalidUploadID:
-			writeErrorResponse(w, r, ErrNoSuchUpload, r.URL.Path)
-		default:
-			writeErrorResponse(w, r, ErrInternalError, r.URL.Path)
-		}
+	if err := api.ObjectAPI.AbortMultipartUpload(bucket, object, uploadID); err != nil {
+		errorIf(err, "Unable to abort multipart upload.")
+		writeErrorResponse(w, r, toAPIErrorCode(err), r.URL.Path)
 		return
 	}
 	writeSuccessNoContent(w)
 }
 
 // ListObjectPartsHandler - List object parts
-func (api objectStorageAPI) ListObjectPartsHandler(w http.ResponseWriter, r *http.Request) {
+func (api objectAPIHandlers) ListObjectPartsHandler(w http.ResponseWriter, r *http.Request) {
 	vars := mux.Vars(r)
 	bucket := vars["bucket"]
 	object := vars["object"]
@@ -940,27 +876,10 @@ func (api objectStorageAPI) ListObjectPartsHandler(w http.ResponseWriter, r *htt
 		writeErrorResponse(w, r, ErrInvalidMaxParts, r.URL.Path)
 		return
 	}
-	if maxParts == 0 {
-		maxParts = maxPartsList
-	}
-
 	listPartsInfo, err := api.ObjectAPI.ListObjectParts(bucket, object, uploadID, partNumberMarker, maxParts)
 	if err != nil {
-		errorIf(err.Trace(), "ListObjectParts failed.", nil)
-		switch err.ToGoError().(type) {
-		case BucketNameInvalid:
-			writeErrorResponse(w, r, ErrInvalidBucketName, r.URL.Path)
-		case BucketNotFound:
-			writeErrorResponse(w, r, ErrNoSuchBucket, r.URL.Path)
-		case ObjectNotFound:
-			writeErrorResponse(w, r, ErrNoSuchKey, r.URL.Path)
-		case ObjectNameInvalid:
-			writeErrorResponse(w, r, ErrNoSuchKey, r.URL.Path)
-		case InvalidUploadID:
-			writeErrorResponse(w, r, ErrNoSuchUpload, r.URL.Path)
-		default:
-			writeErrorResponse(w, r, ErrInternalError, r.URL.Path)
-		}
+		errorIf(err, "Unable to list uploaded parts.")
+		writeErrorResponse(w, r, toAPIErrorCode(err), r.URL.Path)
 		return
 	}
 	response := generateListPartsResponse(listPartsInfo)
@@ -972,7 +891,7 @@ func (api objectStorageAPI) ListObjectPartsHandler(w http.ResponseWriter, r *htt
 }
 
 // CompleteMultipartUploadHandler - Complete multipart upload
-func (api objectStorageAPI) CompleteMultipartUploadHandler(w http.ResponseWriter, r *http.Request) {
+func (api objectAPIHandlers) CompleteMultipartUploadHandler(w http.ResponseWriter, r *http.Request) {
 	vars := mux.Vars(r)
 	bucket := vars["bucket"]
 	object := vars["object"]
@@ -980,8 +899,8 @@ func (api objectStorageAPI) CompleteMultipartUploadHandler(w http.ResponseWriter
 	// Get upload id.
 	uploadID, _, _, _ := getObjectResources(r.URL.Query())
 
-	var objInfo ObjectInfo
-	var err *probe.Error
+	var md5Sum string
+	var err error
 	switch getRequestAuthType(r) {
 	default:
 		// For all unknown auth types return error.
@@ -999,14 +918,19 @@ func (api objectStorageAPI) CompleteMultipartUploadHandler(w http.ResponseWriter
 			return
 		}
 	}
-	completeMultipartBytes, e := ioutil.ReadAll(r.Body)
-	if e != nil {
-		errorIf(probe.NewError(e), "CompleteMultipartUpload failed.", nil)
+	completeMultipartBytes, err := ioutil.ReadAll(r.Body)
+	if err != nil {
+		errorIf(err, "Unable to complete multipart upload.")
 		writeErrorResponse(w, r, ErrInternalError, r.URL.Path)
 		return
 	}
 	complMultipartUpload := &completeMultipartUpload{}
-	if e = xml.Unmarshal(completeMultipartBytes, complMultipartUpload); e != nil {
+	if err = xml.Unmarshal(completeMultipartBytes, complMultipartUpload); err != nil {
+		errorIf(err, "Unable to parse complete multipart upload XML.")
+		writeErrorResponse(w, r, ErrMalformedXML, r.URL.Path)
+		return
+	}
+	if len(complMultipartUpload.Parts) == 0 {
 		writeErrorResponse(w, r, ErrMalformedXML, r.URL.Path)
 		return
 	}
@@ -1015,38 +939,23 @@ func (api objectStorageAPI) CompleteMultipartUploadHandler(w http.ResponseWriter
 		return
 	}
 	// Complete parts.
-	completeParts := complMultipartUpload.Parts
-
+	var completeParts []completePart
+	for _, part := range complMultipartUpload.Parts {
+		part.ETag = strings.TrimPrefix(part.ETag, "\"")
+		part.ETag = strings.TrimSuffix(part.ETag, "\"")
+		completeParts = append(completeParts, part)
+	}
 	// Complete multipart upload.
-	objInfo, err = api.ObjectAPI.CompleteMultipartUpload(bucket, object, uploadID, completeParts)
+	md5Sum, err = api.ObjectAPI.CompleteMultipartUpload(bucket, object, uploadID, completeParts)
 	if err != nil {
-		errorIf(err.Trace(), "CompleteMultipartUpload failed.", nil)
-		switch err.ToGoError().(type) {
-		case BucketNameInvalid:
-			writeErrorResponse(w, r, ErrInvalidBucketName, r.URL.Path)
-		case BucketNotFound:
-			writeErrorResponse(w, r, ErrNoSuchBucket, r.URL.Path)
-		case ObjectNotFound:
-			writeErrorResponse(w, r, ErrNoSuchKey, r.URL.Path)
-		case ObjectNameInvalid:
-			writeErrorResponse(w, r, ErrNoSuchKey, r.URL.Path)
-		case InvalidUploadID:
-			writeErrorResponse(w, r, ErrNoSuchUpload, r.URL.Path)
-		case InvalidPart:
-			writeErrorResponse(w, r, ErrInvalidPart, r.URL.Path)
-		case InvalidPartOrder:
-			writeErrorResponse(w, r, ErrInvalidPartOrder, r.URL.Path)
-		case IncompleteBody:
-			writeErrorResponse(w, r, ErrIncompleteBody, r.URL.Path)
-		default:
-			writeErrorResponse(w, r, ErrInternalError, r.URL.Path)
-		}
+		errorIf(err, "Unable to complete multipart upload.")
+		writeErrorResponse(w, r, toAPIErrorCode(err), r.URL.Path)
 		return
 	}
 	// Get object location.
 	location := getLocation(r)
 	// Generate complete multipart response.
-	response := generateCompleteMultpartUploadResponse(bucket, object, location, objInfo.MD5Sum)
+	response := generateCompleteMultpartUploadResponse(bucket, object, location, md5Sum)
 	encodedSuccessResponse := encodeResponse(response)
 	// Write headers.
 	setCommonHeaders(w)
@@ -1054,10 +963,10 @@ func (api objectStorageAPI) CompleteMultipartUploadHandler(w http.ResponseWriter
 	writeSuccessResponse(w, encodedSuccessResponse)
 }
 
-/// Delete objectStorageAPI
+/// Delete objectAPIHandlers
 
 // DeleteObjectHandler - delete an object
-func (api objectStorageAPI) DeleteObjectHandler(w http.ResponseWriter, r *http.Request) {
+func (api objectAPIHandlers) DeleteObjectHandler(w http.ResponseWriter, r *http.Request) {
 	vars := mux.Vars(r)
 	bucket := vars["bucket"]
 	object := vars["object"]
@@ -1079,22 +988,9 @@ func (api objectStorageAPI) DeleteObjectHandler(w http.ResponseWriter, r *http.R
 			return
 		}
 	}
-	err := api.ObjectAPI.DeleteObject(bucket, object)
-	if err != nil {
-		errorIf(err.Trace(), "DeleteObject failed.", nil)
-		switch err.ToGoError().(type) {
-		case BucketNameInvalid:
-			writeErrorResponse(w, r, ErrInvalidBucketName, r.URL.Path)
-		case BucketNotFound:
-			writeErrorResponse(w, r, ErrNoSuchBucket, r.URL.Path)
-		case ObjectNotFound:
-			writeErrorResponse(w, r, ErrNoSuchKey, r.URL.Path)
-		case ObjectNameInvalid:
-			writeErrorResponse(w, r, ErrNoSuchKey, r.URL.Path)
-		default:
-			writeErrorResponse(w, r, ErrInternalError, r.URL.Path)
-		}
-		return
-	}
+	/// http://docs.aws.amazon.com/AmazonS3/latest/API/RESTObjectDELETE.html
+	/// Ignore delete object errors, since we are suppposed to reply
+	/// only 204.
+	api.ObjectAPI.DeleteObject(bucket, object)
 	writeSuccessNoContent(w)
 }

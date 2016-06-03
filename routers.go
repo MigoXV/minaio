@@ -17,29 +17,54 @@
 package main
 
 import (
+	"errors"
 	"net/http"
 
 	router "github.com/gorilla/mux"
 )
 
+// newObjectLayer - initialize any object layer depending on the
+// number of export paths.
+func newObjectLayer(exportPaths []string) (ObjectLayer, error) {
+	if len(exportPaths) == 1 {
+		exportPath := exportPaths[0]
+		// Initialize FS object layer.
+		return newFSObjects(exportPath)
+	}
+	// Initialize XL object layer.
+	objAPI, err := newXLObjects(exportPaths)
+	if err == errXLWriteQuorum {
+		return objAPI, errors.New("Disks are different with last minio server run.")
+	}
+	return objAPI, err
+}
+
 // configureServer handler returns final handler for the http server.
-func configureServerHandler(objectAPI ObjectAPI) http.Handler {
+func configureServerHandler(srvCmdConfig serverCmdConfig) http.Handler {
+	objAPI, err := newObjectLayer(srvCmdConfig.exportPaths)
+	fatalIf(err, "Unable to intialize object layer.")
+
+	// Initialize storage rpc server.
+	storageRPC, err := newRPCServer(srvCmdConfig.exportPaths[0]) // FIXME: should only have one path.
+	fatalIf(err, "Unable to initialize storage RPC server.")
+
 	// Initialize API.
-	api := objectStorageAPI{
-		ObjectAPI: objectAPI,
+	apiHandlers := objectAPIHandlers{
+		ObjectAPI: objAPI,
 	}
 
 	// Initialize Web.
-	web := &webAPI{
-		ObjectAPI: objectAPI,
+	webHandlers := &webAPIHandlers{
+		ObjectAPI: objAPI,
 	}
 
 	// Initialize router.
 	mux := router.NewRouter()
 
 	// Register all routers.
-	registerWebRouter(mux, web)
-	registerAPIRouter(mux, api)
+	registerStorageRPCRouter(mux, storageRPC)
+	registerWebRouter(mux, webHandlers)
+	registerAPIRouter(mux, apiHandlers)
 	// Add new routers here.
 
 	// List of some generic handlers which are applied for all

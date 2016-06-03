@@ -18,29 +18,45 @@ package main
 
 import (
 	"encoding/base64"
+	"encoding/xml"
+	"io"
 	"strings"
-
-	"github.com/minio/minio/pkg/probe"
 )
 
+// xmlDecoder provide decoded value in xml.
+func xmlDecoder(body io.Reader, v interface{}) error {
+	d := xml.NewDecoder(body)
+	return d.Decode(v)
+}
+
 // checkValidMD5 - verify if valid md5, returns md5 in bytes.
-func checkValidMD5(md5 string) ([]byte, *probe.Error) {
-	md5Bytes, e := base64.StdEncoding.DecodeString(strings.TrimSpace(md5))
-	if e != nil {
-		return nil, probe.NewError(e)
-	}
-	return md5Bytes, nil
+func checkValidMD5(md5 string) ([]byte, error) {
+	return base64.StdEncoding.DecodeString(strings.TrimSpace(md5))
 }
 
 /// http://docs.aws.amazon.com/AmazonS3/latest/dev/UploadingObjects.html
 const (
 	// maximum object size per PUT request is 5GiB
 	maxObjectSize = 1024 * 1024 * 1024 * 5
+	// minimum Part size for multipart upload is 5MB
+	minPartSize = 1024 * 1024 * 5
+	// maximum Part ID for multipart upload is 10000 (Acceptable values range from 1 to 10000 inclusive)
+	maxPartID = 10000
 )
 
 // isMaxObjectSize - verify if max object size
 func isMaxObjectSize(size int64) bool {
 	return size > maxObjectSize
+}
+
+// Check if part size is more than or equal to minimum allowed size.
+func isMinAllowedPartSize(size int64) bool {
+	return size >= minPartSize
+}
+
+// isMaxPartNumber - Check if part ID is greater than the maximum allowed ID.
+func isMaxPartID(partID int) bool {
+	return partID > maxPartID
 }
 
 func contains(stringList []string, element string) bool {
@@ -49,6 +65,5 @@ func contains(stringList []string, element string) bool {
 			return true
 		}
 	}
-
 	return false
 }

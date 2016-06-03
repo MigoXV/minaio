@@ -17,7 +17,6 @@
 package main
 
 import (
-	"crypto/tls"
 	"errors"
 	"fmt"
 	"net"
@@ -27,16 +26,15 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/minio/cli"
 	"github.com/minio/mc/pkg/console"
-	"github.com/minio/minio/pkg/minhttp"
-	"github.com/minio/minio/pkg/probe"
 )
 
 var serverCmd = cli.Command{
 	Name:  "server",
-	Usage: "Start Minio cloud storage server.",
+	Usage: "Start object storage server.",
 	Flags: []cli.Flag{
 		cli.StringFlag{
 			Name:  "address",
@@ -66,43 +64,46 @@ EXAMPLES:
 
   3. Start minio server on Windows.
       $ minio {{.Name}} C:\MyShare
+
+  4. Start minio server 12 disks to enable erasure coded layer with 6 data and 6 parity.
+      $ minio {{.Name}} /mnt/export1/backend /mnt/export2/backend /mnt/export3/backend /mnt/export4/backend \
+          /mnt/export5/backend /mnt/export6/backend /mnt/export7/backend /mnt/export8/backend /mnt/export9/backend \
+          /mnt/export10/backend /mnt/export11/backend /mnt/export12/backend
 `,
 }
 
+type serverCmdConfig struct {
+	serverAddr  string
+	exportPaths []string
+}
+
 // configureServer configure a new server instance
-func configureServer(serverAddr string, objectAPI ObjectAPI) *http.Server {
+func configureServer(srvCmdConfig serverCmdConfig) *http.Server {
 	// Minio server config
 	apiServer := &http.Server{
-		Addr:           serverAddr,
-		Handler:        configureServerHandler(objectAPI),
+		Addr: srvCmdConfig.serverAddr,
+		// Adding timeout of 10 minutes for unresponsive client connections.
+		ReadTimeout:    10 * time.Minute,
+		WriteTimeout:   10 * time.Minute,
+		Handler:        configureServerHandler(srvCmdConfig),
 		MaxHeaderBytes: 1 << 20,
-	}
-
-	// Configure TLS if certs are available.
-	if isSSL() {
-		var e error
-		apiServer.TLSConfig = &tls.Config{}
-		apiServer.TLSConfig.Certificates = make([]tls.Certificate, 1)
-		apiServer.TLSConfig.Certificates[0], e = tls.LoadX509KeyPair(mustGetCertFile(), mustGetKeyFile())
-		fatalIf(probe.NewError(e), "Unable to load certificates.", nil)
 	}
 
 	// Returns configured HTTP server.
 	return apiServer
 }
 
-// Print listen ips.
-func printListenIPs(httpServerConf *http.Server) {
-	host, port, e := net.SplitHostPort(httpServerConf.Addr)
-	fatalIf(probe.NewError(e), "Unable to split host port.", nil)
+// getListenIPs - gets all the ips to listen on.
+func getListenIPs(httpServerConf *http.Server) (hosts []string, port string) {
+	host, port, err := net.SplitHostPort(httpServerConf.Addr)
+	fatalIf(err, "Unable to parse host port.")
 
-	var hosts []string
 	switch {
 	case host != "":
 		hosts = append(hosts, host)
 	default:
-		addrs, e := net.InterfaceAddrs()
-		fatalIf(probe.NewError(e), "Unable to get interface address.", nil)
+		addrs, err := net.InterfaceAddrs()
+		fatalIf(err, "Unable to determine network interface address.")
 		for _, addr := range addrs {
 			if addr.Network() == "ip+net" {
 				host := strings.Split(addr.String(), "/")[0]
@@ -112,8 +113,13 @@ func printListenIPs(httpServerConf *http.Server) {
 			}
 		}
 	}
+	return hosts, port
+}
+
+// Print listen ips.
+func printListenIPs(tls bool, hosts []string, port string) {
 	for _, host := range hosts {
-		if httpServerConf.TLSConfig != nil {
+		if tls {
 			console.Printf("    https://%s:%s\n", host, port)
 		} else {
 			console.Printf("    http://%s:%s\n", host, port)
@@ -125,7 +131,7 @@ func printListenIPs(httpServerConf *http.Server) {
 func initServerConfig(c *cli.Context) {
 	// Save new config.
 	err := serverConfig.Save()
-	fatalIf(err.Trace(), "Unable to save config.", nil)
+	fatalIf(err, "Unable to save config.")
 
 	// Fetch access keys from environment variables if any and update the config.
 	accessKey := os.Getenv("MINIO_ACCESS_KEY")
@@ -134,34 +140,36 @@ func initServerConfig(c *cli.Context) {
 	// Validate if both keys are specified and they are valid save them.
 	if accessKey != "" && secretKey != "" {
 		if !isValidAccessKey.MatchString(accessKey) {
-			fatalIf(probe.NewError(errInvalidArgument), "Access key does not have required length", nil)
+			fatalIf(errInvalidArgument, "Invalid access key.")
 		}
 		if !isValidSecretKey.MatchString(secretKey) {
-			fatalIf(probe.NewError(errInvalidArgument), "Secret key does not have required length", nil)
+			fatalIf(errInvalidArgument, "Invalid secret key.")
 		}
 		serverConfig.SetCredential(credential{
 			AccessKeyID:     accessKey,
 			SecretAccessKey: secretKey,
 		})
 	}
+
+	// Set maxOpenFiles, This is necessary since default operating
+	// system limits of 1024, 2048 are not enough for Minio server.
+	setMaxOpenFiles()
+	// Do not fail if this is not allowed, lower limits are fine as well.
 }
 
 // Check server arguments.
 func checkServerSyntax(c *cli.Context) {
-	if c.Args().First() == "help" {
+	if !c.Args().Present() || c.Args().First() == "help" {
 		cli.ShowCommandHelpAndExit(c, "server", 1)
-	}
-	if len(c.Args()) > 2 {
-		fatalIf(probe.NewError(errInvalidArgument), "Unnecessary arguments passed. Please refer ‘minio server --help’.", nil)
 	}
 }
 
 // Extract port number from address address should be of the form host:port.
 func getPort(address string) int {
-	_, portStr, e := net.SplitHostPort(address)
-	fatalIf(probe.NewError(e), "Unable to split host port.", nil)
-	portInt, e := strconv.Atoi(portStr)
-	fatalIf(probe.NewError(e), "Invalid port number.", nil)
+	_, portStr, err := net.SplitHostPort(address)
+	fatalIf(err, "Unable to parse host port.")
+	portInt, err := strconv.Atoi(portStr)
+	fatalIf(err, "Invalid port number.")
 	return portInt
 }
 
@@ -175,11 +183,11 @@ func getPort(address string) int {
 // on 127.0.0.1 even though minio server is running. So before we start
 // the minio server we make sure that the port is free on all the IPs.
 func checkPortAvailability(port int) {
-	isAddrInUse := func(e error) bool {
+	isAddrInUse := func(err error) bool {
 		// Check if the syscall error is EADDRINUSE.
 		// EADDRINUSE is the system call error if another process is
 		// already listening at the specified port.
-		neterr, ok := e.(*net.OpError)
+		neterr, ok := err.(*net.OpError)
 		if !ok {
 			return false
 		}
@@ -196,19 +204,19 @@ func checkPortAvailability(port int) {
 		}
 		return true
 	}
-	ifcs, e := net.Interfaces()
-	if e != nil {
-		fatalIf(probe.NewError(e), "Unable to list interfaces.", nil)
+	ifcs, err := net.Interfaces()
+	if err != nil {
+		fatalIf(err, "Unable to list interfaces.")
 	}
 	for _, ifc := range ifcs {
-		addrs, e := ifc.Addrs()
-		if e != nil {
-			fatalIf(probe.NewError(e), fmt.Sprintf("Unable to list addresses on interface %s.", ifc.Name), nil)
+		addrs, err := ifc.Addrs()
+		if err != nil {
+			fatalIf(err, "Unable to list addresses on interface %s.", ifc.Name)
 		}
 		for _, addr := range addrs {
 			ipnet, ok := addr.(*net.IPNet)
 			if !ok {
-				errorIf(probe.NewError(errors.New("")), "Interface type assertion to (*net.IPNet) failed.", nil)
+				errorIf(errors.New(""), "Failed to assert type on (*net.IPNet) interface.")
 				continue
 			}
 			ip := ipnet.IP
@@ -217,19 +225,18 @@ func checkPortAvailability(port int) {
 				network = "tcp6"
 			}
 			tcpAddr := net.TCPAddr{IP: ip, Port: port, Zone: ifc.Name}
-			l, e := net.ListenTCP(network, &tcpAddr)
-			if e != nil {
-				if isAddrInUse(e) {
+			l, err := net.ListenTCP(network, &tcpAddr)
+			if err != nil {
+				if isAddrInUse(err) {
 					// Fail if port is already in use.
-					fatalIf(probe.NewError(e), fmt.Sprintf("Unable to listen on IP %s, port %.d", tcpAddr.IP, tcpAddr.Port), nil)
+					fatalIf(err, "Unable to listen on %s:%.d.", tcpAddr.IP, tcpAddr.Port)
 				} else {
 					// Ignore other errors.
 					continue
 				}
 			}
-			e = l.Close()
-			if e != nil {
-				fatalIf(probe.NewError(e), fmt.Sprintf("Unable to close listener on IP %s, port %.d", tcpAddr.IP, tcpAddr.Port), nil)
+			if err = l.Close(); err != nil {
+				fatalIf(err, "Unable to close listener on %s:%.d.", tcpAddr.IP, tcpAddr.Port)
 			}
 		}
 	}
@@ -255,25 +262,17 @@ func serverMain(c *cli.Context) {
 		}
 	}
 
-	// Check configured ports.
+	// Check if requested port is available.
 	checkPortAvailability(getPort(net.JoinHostPort(host, port)))
 
-	var objectAPI ObjectAPI
-	var err *probe.Error
-
-	// Set backend FS type.
-	fsPath := strings.TrimSpace(c.Args().Get(0))
-	if fsPath != "" {
-		// Last argument is always a file system path, verify if it exists and is accessible.
-		_, e := os.Stat(fsPath)
-		fatalIf(probe.NewError(e), "Unable to validate the path", nil)
-		// Initialize filesystem storage layer.
-		objectAPI, err = newFS(fsPath)
-		fatalIf(err.Trace(fsPath), "Initializing filesystem failed.", nil)
-	}
+	// Save all command line args as export paths.
+	exportPaths := c.Args()
 
 	// Configure server.
-	apiServer := configureServer(serverAddress, objectAPI)
+	apiServer := configureServer(serverCmdConfig{
+		serverAddr:  serverAddress,
+		exportPaths: exportPaths,
+	})
 
 	// Credential.
 	cred := serverConfig.GetCredential()
@@ -284,26 +283,43 @@ func serverMain(c *cli.Context) {
 	// Print credentials and region.
 	console.Println("\n" + cred.String() + "  " + colorMagenta("Region: ") + colorWhite(region))
 
+	hosts, port := getListenIPs(apiServer) // get listen ips and port.
+	tls := apiServer.TLSConfig != nil      // 'true' if TLS is enabled.
+
 	console.Println("\nMinio Object Storage:")
 	// Print api listen ips.
-	printListenIPs(apiServer)
+	printListenIPs(tls, hosts, port)
 
 	console.Println("\nMinio Browser:")
 	// Print browser listen ips.
-	printListenIPs(apiServer)
+	printListenIPs(tls, hosts, port)
 
 	console.Println("\nTo configure Minio Client:")
-	// Download 'mc' links.
+
+	// Figure out right endpoint for 'mc'.
+	endpoint := fmt.Sprintf("http://%s:%s", hosts[0], port)
+	if tls {
+		endpoint = fmt.Sprintf("https://%s:%s", hosts[0], port)
+	}
+
+	// Download 'mc' info.
 	if runtime.GOOS == "windows" {
-		console.Println("    Download 'mc' from https://dl.minio.io/client/mc/release/" + runtime.GOOS + "-" + runtime.GOARCH + "/mc.exe")
-		console.Println("    $ mc.exe config host add myminio http://localhost:9000 " + cred.AccessKeyID + " " + cred.SecretAccessKey)
+		console.Printf("    Download 'mc' from https://dl.minio.io/client/mc/release/%s-%s/mc.exe\n", runtime.GOOS, runtime.GOARCH)
+		console.Printf("    $ mc.exe config host add myminio %s %s %s\n", endpoint, cred.AccessKeyID, cred.SecretAccessKey)
 	} else {
-		console.Println("    $ wget https://dl.minio.io/client/mc/release/" + runtime.GOOS + "-" + runtime.GOARCH + "/mc")
-		console.Println("    $ chmod 755 mc")
-		console.Println("    $ ./mc config host add myminio http://localhost:9000 " + cred.AccessKeyID + " " + cred.SecretAccessKey)
+		console.Printf("    $ wget https://dl.minio.io/client/mc/release/%s-%s/mc\n", runtime.GOOS, runtime.GOARCH)
+		console.Printf("    $ chmod 755 mc\n")
+		console.Printf("    $ ./mc config host add myminio %s %s %s\n", endpoint, cred.AccessKeyID, cred.SecretAccessKey)
 	}
 
 	// Start server.
-	err = minhttp.ListenAndServe(apiServer)
-	errorIf(err.Trace(), "Failed to start the minio server.", nil)
+	var err error
+	// Configure TLS if certs are available.
+	if isSSL() {
+		err = apiServer.ListenAndServeTLS(mustGetCertFile(), mustGetKeyFile())
+	} else {
+		// Fallback to http.
+		err = apiServer.ListenAndServe()
+	}
+	fatalIf(err, "Failed to start minio server.")
 }

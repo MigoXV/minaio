@@ -29,8 +29,8 @@ import (
 
 // isContainerized returns true if we are inside a containerized environment.
 func isContainerized() bool {
-	// Docker containers contain ".dockerinit" at its root path.
-	if _, e := os.Stat("/.dockerinit"); e == nil {
+	// Docker containers contain ".dockerenv" at their root path.
+	if _, e := os.Stat("/.dockerenv"); e == nil {
 		return true
 	}
 
@@ -39,6 +39,11 @@ func isContainerized() bool {
 		if strings.Contains(string(cgroupData), "/docker-") {
 			return true
 		}
+	}
+
+	// Check if env var explicitly set
+	if allow := os.Getenv("ALLOW_CONTAINER_ROOT"); allow == "1" || strings.ToLower(allow) == "true" {
+		return true
 	}
 
 	/* Add checks for non-docker containers here. */
