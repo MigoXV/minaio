@@ -87,7 +87,6 @@ func pickValidErasureInfo(eInfos []erasureInfo) erasureInfo {
 type statInfo struct {
 	Size    int64     `json:"size"`    // Size of the object `xl.json`.
 	ModTime time.Time `json:"modTime"` // ModTime of the object `xl.json`.
-	Version int64     `json:"version"` // Version of the object `xl.json`, useful to calculate quorum.
 }
 
 // A xlMetaV1 represents `xl.json` metadata header.
@@ -107,11 +106,10 @@ type xlMetaV1 struct {
 	Parts []objectPartInfo `json:"parts,omitempty"`
 }
 
-// newXLMetaV1 - initializes new xlMetaV1, adds version, allocates a
-// fresh erasure info.
-func newXLMetaV1(dataBlocks, parityBlocks int) (xlMeta xlMetaV1) {
+// newXLMetaV1 - initializes new xlMetaV1, adds version, allocates a fresh erasure info.
+func newXLMetaV1(object string, dataBlocks, parityBlocks int) (xlMeta xlMetaV1) {
 	xlMeta = xlMetaV1{}
-	xlMeta.Version = "1"
+	xlMeta.Version = "1.0.0"
 	xlMeta.Format = "xl"
 	xlMeta.Minio.Release = minioReleaseTag
 	xlMeta.Erasure = erasureInfo{
@@ -119,7 +117,7 @@ func newXLMetaV1(dataBlocks, parityBlocks int) (xlMeta xlMetaV1) {
 		DataBlocks:   dataBlocks,
 		ParityBlocks: parityBlocks,
 		BlockSize:    blockSizeV1,
-		Distribution: randInts(dataBlocks + parityBlocks),
+		Distribution: hashOrder(object, dataBlocks+parityBlocks),
 	}
 	return xlMeta
 }
@@ -127,7 +125,7 @@ func newXLMetaV1(dataBlocks, parityBlocks int) (xlMeta xlMetaV1) {
 // IsValid - tells if the format is sane by validating the version
 // string and format style.
 func (m xlMetaV1) IsValid() bool {
-	return m.Version == "1" && m.Format == "xl"
+	return m.Version == "1.0.0" && m.Format == "xl"
 }
 
 // ObjectPartIndex - returns the index of matching object part number.
@@ -167,15 +165,14 @@ func (m *xlMetaV1) AddObjectPart(partNumber int, partName string, partETag strin
 
 // ObjectToPartOffset - translate offset of an object to offset of its individual part.
 func (m xlMetaV1) ObjectToPartOffset(offset int64) (partIndex int, partOffset int64, err error) {
+	if offset == 0 {
+		// Special case - if offset is 0, then partIndex and partOffset are always 0.
+		return 0, 0, nil
+	}
 	partOffset = offset
 	// Seek until object offset maps to a particular part offset.
 	for i, part := range m.Parts {
 		partIndex = i
-		// Last part can be of '0' bytes, treat it specially and
-		// return right here.
-		if part.Size == 0 {
-			return partIndex, partOffset, nil
-		}
 		// Offset is smaller than size we have reached the proper part offset.
 		if partOffset < part.Size {
 			return partIndex, partOffset, nil
@@ -199,6 +196,15 @@ func pickValidXLMeta(xlMetas []xlMetaV1) xlMetaV1 {
 	panic("Unable to look for valid XL metadata content")
 }
 
+// list of all errors that can be ignored in a metadata operation.
+var objMetadataOpIgnoredErrs = []error{
+	errDiskNotFound,
+	errDiskAccessDenied,
+	errFaultyDisk,
+	errVolumeNotFound,
+	errFileAccessDenied,
+}
+
 // readXLMetadata - returns the object metadata `xl.json` content from
 // one of the disks picked at random.
 func (xl xlObjects) readXLMetadata(bucket, object string) (xlMeta xlMetaV1, err error) {
@@ -206,94 +212,43 @@ func (xl xlObjects) readXLMetadata(bucket, object string) (xlMeta xlMetaV1, err 
 		if disk == nil {
 			continue
 		}
-		var buf []byte
-		buf, err = readAll(disk, bucket, path.Join(object, xlMetaJSONFile))
-		if err != nil {
-			// For any reason disk is not available continue and read from other disks.
-			if err == errDiskNotFound {
-				continue
-			}
-			return xlMetaV1{}, err
+		xlMeta, err = readXLMeta(disk, bucket, object)
+		if err == nil {
+			return xlMeta, nil
 		}
-		err = json.Unmarshal(buf, &xlMeta)
-		if err != nil {
-			return xlMetaV1{}, err
+		// For any reason disk or bucket is not available continue
+		// and read from other disks.
+		if isErrIgnored(err, objMetadataOpIgnoredErrs) {
+			continue
 		}
 		break
 	}
-	return xlMeta, nil
+	// Return error here.
+	return xlMetaV1{}, err
 }
 
-// renameXLMetadata - renames `xl.json` from source prefix to destination prefix.
-func (xl xlObjects) renameXLMetadata(srcBucket, srcPrefix, dstBucket, dstPrefix string) error {
+// Undo rename xl metadata, renames successfully renamed `xl.json` back to source location.
+func (xl xlObjects) undoRenameXLMetadata(srcBucket, srcPrefix, dstBucket, dstPrefix string, errs []error) {
 	var wg = &sync.WaitGroup{}
-	var mErrs = make([]error, len(xl.storageDisks))
-
 	srcJSONFile := path.Join(srcPrefix, xlMetaJSONFile)
 	dstJSONFile := path.Join(dstPrefix, xlMetaJSONFile)
-	// Rename `xl.json` to all disks in parallel.
+
+	// Undo rename `xl.json` on disks where RenameFile succeeded.
 	for index, disk := range xl.storageDisks {
 		if disk == nil {
-			mErrs[index] = errDiskNotFound
 			continue
 		}
+		// Undo rename object in parallel.
 		wg.Add(1)
-		// Rename `xl.json` in a routine.
 		go func(index int, disk StorageAPI) {
 			defer wg.Done()
-			// Renames `xl.json` from source prefix to destination prefix.
-			rErr := disk.RenameFile(srcBucket, srcJSONFile, dstBucket, dstJSONFile)
-			if rErr != nil {
-				mErrs[index] = rErr
+			if errs[index] != nil {
 				return
 			}
-			// Delete any dangling directories.
-			dErr := disk.DeleteFile(srcBucket, srcPrefix)
-			if dErr != nil {
-				mErrs[index] = dErr
-				return
-			}
-			mErrs[index] = nil
+			_ = disk.RenameFile(dstBucket, dstJSONFile, srcBucket, srcJSONFile)
 		}(index, disk)
 	}
-	// Wait for all the routines.
 	wg.Wait()
-
-	// Gather err count.
-	var errCount = 0
-	for _, err := range mErrs {
-		if err == nil {
-			continue
-		}
-		errCount++
-	}
-	// We can safely allow RenameFile errors up to len(xl.storageDisks) - xl.writeQuorum
-	// otherwise return failure. Cleanup successful renames.
-	if errCount > len(xl.storageDisks)-xl.writeQuorum {
-		// Check we have successful read quorum.
-		if errCount <= len(xl.storageDisks)-xl.readQuorum {
-			return nil // Return success.
-		} // else - failed to acquire read quorum.
-
-		// Undo rename `xl.json` on disks where RenameFile succeeded.
-		for index, disk := range xl.storageDisks {
-			if disk == nil {
-				continue
-			}
-			// Undo rename object in parallel.
-			wg.Add(1)
-			go func(index int, disk StorageAPI) {
-				defer wg.Done()
-				if mErrs[index] != nil {
-					return
-				}
-				_ = disk.RenameFile(dstBucket, dstJSONFile, srcBucket, srcJSONFile)
-			}(index, disk)
-		}
-		wg.Wait()
-		return errXLWriteQuorum
-	}
-	return nil
 }
 
 // deleteXLMetadata - deletes `xl.json` on a single disk.
@@ -312,23 +267,37 @@ func writeXLMetadata(disk StorageAPI, bucket, prefix string, xlMeta xlMetaV1) er
 		return err
 	}
 	// Persist marshalled data.
-	n, err := disk.AppendFile(bucket, jsonFile, metadataBytes)
-	if err != nil {
-		return err
+	return disk.AppendFile(bucket, jsonFile, metadataBytes)
+}
+
+// deleteAllXLMetadata - deletes all partially written `xl.json` depending on errs.
+func deleteAllXLMetadata(disks []StorageAPI, bucket, prefix string, errs []error) {
+	var wg = &sync.WaitGroup{}
+	// Delete all the `xl.json` left over.
+	for index, disk := range disks {
+		if disk == nil {
+			continue
+		}
+		// Undo rename object in parallel.
+		wg.Add(1)
+		go func(index int, disk StorageAPI) {
+			defer wg.Done()
+			if errs[index] != nil {
+				return
+			}
+			_ = deleteXLMetdata(disk, bucket, prefix)
+		}(index, disk)
 	}
-	if n != int64(len(metadataBytes)) {
-		return errUnexpected
-	}
-	return nil
+	wg.Wait()
 }
 
 // writeUniqueXLMetadata - writes unique `xl.json` content for each disk in order.
-func (xl xlObjects) writeUniqueXLMetadata(bucket, prefix string, xlMetas []xlMetaV1) error {
+func writeUniqueXLMetadata(disks []StorageAPI, bucket, prefix string, xlMetas []xlMetaV1, writeQuorum, readQuorum int) error {
 	var wg = &sync.WaitGroup{}
-	var mErrs = make([]error, len(xl.storageDisks))
+	var mErrs = make([]error, len(disks))
 
 	// Start writing `xl.json` to all disks in parallel.
-	for index, disk := range xl.storageDisks {
+	for index, disk := range disks {
 		if disk == nil {
 			mErrs[index] = errDiskNotFound
 			continue
@@ -352,48 +321,48 @@ func (xl xlObjects) writeUniqueXLMetadata(bucket, prefix string, xlMetas []xlMet
 	// Wait for all the routines.
 	wg.Wait()
 
-	var errCount = 0
-	// Return the first error.
-	for _, err := range mErrs {
-		if err == nil {
-			continue
-		}
-		errCount++
-	}
-	// Count all the errors and validate if we have write quorum.
-	if errCount > len(xl.storageDisks)-xl.writeQuorum {
-		// Validate if we have read quorum, then return success.
-		if errCount > len(xl.storageDisks)-xl.readQuorum {
+	// Do we have write quorum?.
+	if !isDiskQuorum(mErrs, writeQuorum) {
+		// Validate if we have read quorum.
+		if isDiskQuorum(mErrs, readQuorum) {
+			// Return success.
 			return nil
 		}
-		// Delete all the `xl.json` left over.
-		for index, disk := range xl.storageDisks {
-			if disk == nil {
-				continue
-			}
-			// Undo rename object in parallel.
-			wg.Add(1)
-			go func(index int, disk StorageAPI) {
-				defer wg.Done()
-				if mErrs[index] != nil {
-					return
-				}
-				_ = deleteXLMetdata(disk, bucket, prefix)
-			}(index, disk)
-		}
-		wg.Wait()
+		// Delete all `xl.json` successfully renamed.
+		deleteAllXLMetadata(disks, bucket, prefix, mErrs)
 		return errXLWriteQuorum
 	}
+
+	// Reduce errors and verify quourm and return.
+	if errCount, reducedErr := reduceErrs(mErrs); reducedErr != nil {
+		if errCount < writeQuorum {
+			// Delete all `xl.json` successfully renamed.
+			deleteAllXLMetadata(disks, bucket, prefix, mErrs)
+			return errXLWriteQuorum
+		}
+		if isErrIgnored(reducedErr, []error{
+			errDiskNotFound,
+			errDiskAccessDenied,
+			errFaultyDisk,
+			errVolumeNotFound,
+		}) {
+			// Success.
+			return nil
+		}
+		return reducedErr
+	}
+
+	// Success.
 	return nil
 }
 
 // writeSameXLMetadata - write `xl.json` on all disks in order.
-func (xl xlObjects) writeSameXLMetadata(bucket, prefix string, xlMeta xlMetaV1) error {
+func writeSameXLMetadata(disks []StorageAPI, bucket, prefix string, xlMeta xlMetaV1, writeQuorum, readQuorum int) error {
 	var wg = &sync.WaitGroup{}
-	var mErrs = make([]error, len(xl.storageDisks))
+	var mErrs = make([]error, len(disks))
 
 	// Start writing `xl.json` to all disks in parallel.
-	for index, disk := range xl.storageDisks {
+	for index, disk := range disks {
 		if disk == nil {
 			mErrs[index] = errDiskNotFound
 			continue
@@ -417,37 +386,38 @@ func (xl xlObjects) writeSameXLMetadata(bucket, prefix string, xlMeta xlMetaV1) 
 	// Wait for all the routines.
 	wg.Wait()
 
-	var errCount = 0
-	// Return the first error.
-	for _, err := range mErrs {
-		if err == nil {
-			continue
-		}
-		errCount++
-	}
-	// Count all the errors and validate if we have write quorum.
-	if errCount > len(xl.storageDisks)-xl.writeQuorum {
-		// Validate if we have read quorum, then return success.
-		if errCount > len(xl.storageDisks)-xl.readQuorum {
+	// Do we have write Quorum?.
+	if !isDiskQuorum(mErrs, writeQuorum) {
+		// Do we have readQuorum?.
+		if isDiskQuorum(mErrs, readQuorum) {
+			// Return success.
 			return nil
 		}
-		// Delete all the `xl.json` left over.
-		for index, disk := range xl.storageDisks {
-			if disk == nil {
-				continue
-			}
-			// Undo rename object in parallel.
-			wg.Add(1)
-			go func(index int, disk StorageAPI) {
-				defer wg.Done()
-				if mErrs[index] != nil {
-					return
-				}
-				_ = deleteXLMetdata(disk, bucket, prefix)
-			}(index, disk)
-		}
-		wg.Wait()
+		// Delete all `xl.json` successfully renamed.
+		deleteAllXLMetadata(disks, bucket, prefix, mErrs)
 		return errXLWriteQuorum
 	}
+
+	// Reduce errors and verify quourm and return.
+	if errCount, reducedErr := reduceErrs(mErrs); reducedErr != nil {
+		if errCount < writeQuorum {
+			// Delete all `xl.json` successfully renamed.
+			deleteAllXLMetadata(disks, bucket, prefix, mErrs)
+			return errXLWriteQuorum
+		}
+		// Ignore specific errors if we are under write quorum.
+		if isErrIgnored(reducedErr, []error{
+			errDiskNotFound,
+			errDiskAccessDenied,
+			errFaultyDisk,
+			errVolumeNotFound,
+		}) {
+			// Success.
+			return nil
+		}
+		return reducedErr
+	}
+
+	// Success.
 	return nil
 }

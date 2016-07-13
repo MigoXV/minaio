@@ -19,7 +19,6 @@ package main
 import (
 	"fmt"
 	"os"
-	"path/filepath"
 	"sort"
 
 	"github.com/minio/cli"
@@ -64,12 +63,6 @@ func init() {
 
 	// Set global trace flag.
 	globalTrace = os.Getenv("MINIO_TRACE") == "1"
-
-	// It is an unsafe practice to run network services as
-	// root. Containers are an exception.
-	if !isContainerized() && os.Geteuid() == 0 {
-		console.Fatalln("Please run ‘minio’ as a non-root user.")
-	}
 }
 
 func migrate() {
@@ -145,11 +138,6 @@ func checkMainSyntax(c *cli.Context) {
 	if configPath == "" {
 		console.Fatalln("Config folder cannot be empty, please specify --config-dir <foldername>.")
 	}
-}
-
-// mustGetProfilePath must get location that the profile will be written to.
-func mustGetProfilePath() string {
-	return filepath.Join(mustGetConfigPath(), globalMinioProfilePath)
 }
 
 func main() {

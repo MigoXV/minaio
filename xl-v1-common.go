@@ -16,7 +16,10 @@
 
 package main
 
-import "path"
+import (
+	"path"
+	"time"
+)
 
 // getLoadBalancedQuorumDisks - fetches load balanced sufficiently
 // randomized quorum disk slice.
@@ -29,7 +32,7 @@ func (xl xlObjects) getLoadBalancedQuorumDisks() (disks []StorageAPI) {
 // randomized) disk slice.
 func (xl xlObjects) getLoadBalancedDisks() (disks []StorageAPI) {
 	// Based on the random shuffling return back randomized disks.
-	for _, i := range randInts(len(xl.storageDisks)) {
+	for _, i := range hashOrder(time.Now().UTC().String(), len(xl.storageDisks)) {
 		disks = append(disks, xl.storageDisks[i-1])
 	}
 	return disks
@@ -56,34 +59,21 @@ func (xl xlObjects) parentDirIsObject(bucket, parent string) bool {
 
 // isObject - returns `true` if the prefix is an object i.e if
 // `xl.json` exists at the leaf, false otherwise.
-func (xl xlObjects) isObject(bucket, prefix string) bool {
+func (xl xlObjects) isObject(bucket, prefix string) (ok bool) {
 	for _, disk := range xl.getLoadBalancedQuorumDisks() {
 		if disk == nil {
 			continue
 		}
+		// Check if 'prefix' is an object on this 'disk', else continue the check the next disk
 		_, err := disk.StatFile(bucket, path.Join(prefix, xlMetaJSONFile))
-		if err != nil {
-			if err == errDiskNotFound {
-				continue
-			}
-			return false
+		if err == nil {
+			return true
 		}
-		break
-	}
-	return true
-}
-
-// statPart - returns fileInfo structure for a successful stat on part file.
-func (xl xlObjects) statPart(bucket, objectPart string) (fileInfo FileInfo, err error) {
-	for _, disk := range xl.getLoadBalancedQuorumDisks() {
-		if disk == nil {
+		// Ignore for file not found,  disk not found or faulty disk.
+		if isErrIgnored(err, walkResultIgnoredErrs) {
 			continue
 		}
-		fileInfo, err = disk.StatFile(bucket, objectPart)
-		if err != nil {
-			return FileInfo{}, err
-		}
-		break
-	}
-	return fileInfo, nil
+		errorIf(err, "Unable to stat a file %s/%s/%s", bucket, prefix, xlMetaJSONFile)
+	} // Exhausted all disks - return false.
+	return false
 }

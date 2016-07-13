@@ -16,7 +16,10 @@
 
 package main
 
-import "github.com/fatih/color"
+import (
+	"github.com/fatih/color"
+	"github.com/minio/minio/pkg/objcache"
+)
 
 // Global constants for Minio.
 const (
@@ -27,7 +30,7 @@ const (
 const (
 	globalMinioConfigVersion = "4"
 	globalMinioConfigDir     = ".minio"
-	globalMinioCertsDir      = ".minio/certs"
+	globalMinioCertsDir      = "certs"
 	globalMinioCertFile      = "public.crt"
 	globalMinioKeyFile       = "private.key"
 	globalMinioConfigFile    = "config.json"
@@ -39,11 +42,21 @@ var (
 	globalQuiet = false // Quiet flag set via command line
 	globalTrace = false // Trace flag set via environment setting.
 	// Add new global flags here.
+
+	// Maximum connections handled per
+	// server, defaults to 0 (unlimited).
+	globalMaxConn = 0
+	// Maximum cache size.
+	globalMaxCacheSize = uint64(maxCacheSize)
+	// Cache expiry.
+	globalCacheExpiry = objcache.DefaultExpiry
+	// Add new variable global values here.
 )
 
 // global colors.
 var (
-	colorMagenta = color.New(color.FgMagenta, color.Bold).SprintfFunc()
-	colorWhite   = color.New(color.FgWhite, color.Bold).SprintfFunc()
-	colorGreen   = color.New(color.FgGreen, color.Bold).SprintfFunc()
+	colorWhite     = color.New(color.FgWhite).SprintfFunc()
+	colorWhiteBold = color.New(color.FgWhite, color.Bold).SprintfFunc()
+	colorBlue      = color.New(color.FgBlue).SprintfFunc()
+	colorBold      = color.New(color.Bold).SprintFunc()
 )

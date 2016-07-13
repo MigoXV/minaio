@@ -17,21 +17,35 @@
 package main
 
 import (
-	"errors"
 	"fmt"
 	"sort"
 
 	"github.com/minio/minio/pkg/disk"
+	"github.com/minio/minio/pkg/objcache"
 )
 
 // XL constants.
 const (
 	// Format config file carries backend format specific details.
 	formatConfigFile = "format.json"
+
+	// Format config tmp file carries backend format.
+	formatConfigFileTmp = "format.json.tmp"
+
 	// XL metadata file carries per object metadata.
 	xlMetaJSONFile = "xl.json"
+
 	// Uploads metadata file carries per multipart object metadata.
 	uploadsJSONFile = "uploads.json"
+
+	// 8GiB cache by default.
+	maxCacheSize = 8 * 1024 * 1024 * 1024
+
+	// Maximum erasure blocks.
+	maxErasureBlocks = 16
+
+	// Minimum erasure blocks.
+	minErasureBlocks = 6
 )
 
 // xlObjects - Implements XL object layer.
@@ -43,34 +57,15 @@ type xlObjects struct {
 	readQuorum    int          // readQuorum minimum required disks to read data.
 	writeQuorum   int          // writeQuorum minimum required disks to write data.
 
-	// List pool management.
-	listPool *treeWalkerPool
+	// ListObjects pool management.
+	listPool *treeWalkPool
+
+	// Object cache for caching objects.
+	objCache *objcache.Cache
+
+	// Object cache enabled.
+	objCacheEnabled bool
 }
-
-// errXLMaxDisks - returned for reached maximum of disks.
-var errXLMaxDisks = errors.New("Number of disks are higher than supported maximum count '16'")
-
-// errXLMinDisks - returned for minimum number of disks.
-var errXLMinDisks = errors.New("Number of disks are smaller than supported minimum count '8'")
-
-// errXLNumDisks - returned for odd number of disks.
-var errXLNumDisks = errors.New("Number of disks should be multiples of '2'")
-
-// errXLReadQuorum - did not meet read quorum.
-var errXLReadQuorum = errors.New("I/O error.  did not meet read quorum.")
-
-// errXLWriteQuorum - did not meet write quorum.
-var errXLWriteQuorum = errors.New("I/O error.  did not meet write quorum.")
-
-// errXLDataCorrupt - err data corrupt.
-var errXLDataCorrupt = errors.New("data likely corrupted, all blocks are zero in length")
-
-const (
-	// Maximum erasure blocks.
-	maxErasureBlocks = 16
-	// Minimum erasure blocks.
-	minErasureBlocks = 8
-)
 
 // Validate if input disks are sufficient for initializing XL.
 func checkSufficientDisks(disks []string) error {
@@ -89,16 +84,28 @@ func checkSufficientDisks(disks []string) error {
 	}
 
 	// Verify if we have even number of disks.
-	// only combination of 8, 12, 16 are supported.
+	// only combination of 6, 8, 10, 12, 14, 16 are supported.
 	if !isEven(totalDisks) {
 		return errXLNumDisks
 	}
 
+	// Success.
 	return nil
 }
 
+// isDiskFound - validates if the disk is found in a list of input disks.
+func isDiskFound(disk string, disks []string) bool {
+	for _, d := range disks {
+		// Disk found return
+		if disk == d {
+			return true
+		}
+	}
+	return false
+}
+
 // newXLObjects - initialize new xl object layer.
-func newXLObjects(disks []string) (ObjectLayer, error) {
+func newXLObjects(disks, ignoredDisks []string) (ObjectLayer, error) {
 	// Validate if input disks are sufficient.
 	if err := checkSufficientDisks(disks); err != nil {
 		return nil, err
@@ -107,24 +114,33 @@ func newXLObjects(disks []string) (ObjectLayer, error) {
 	// Bootstrap disks.
 	storageDisks := make([]StorageAPI, len(disks))
 	for index, disk := range disks {
+		// Check if disk is ignored.
+		if isDiskFound(disk, ignoredDisks) {
+			storageDisks[index] = nil
+			continue
+		}
 		var err error
-		// Intentionally ignore disk not found errors. XL will
-		// manage such errors internally.
+		// Intentionally ignore disk not found errors. XL is designed
+		// to handle these errors internally.
 		storageDisks[index], err = newStorageAPI(disk)
 		if err != nil && err != errDiskNotFound {
 			return nil, err
 		}
 	}
 
-	// Runs house keeping code, like creating minioMetaBucket, cleaning up tmp files etc.
-	xlHouseKeeping(storageDisks)
-
-	// Attempt to load all `format.json`
+	// Attempt to load all `format.json`.
 	formatConfigs, sErrs := loadAllFormats(storageDisks)
 
-	// Generic format check validates all necessary cases.
+	// Generic format check validates
+	// if (no quorum) return error
+	// if (disks not recognized) // Always error.
 	if err := genericFormatCheck(formatConfigs, sErrs); err != nil {
 		return nil, err
+	}
+
+	// Initialize meta volume, if volume already exists ignores it.
+	if err := initMetaVolume(storageDisks); err != nil {
+		return nil, fmt.Errorf("Unable to initialize '.minio' meta volume, %s", err)
 	}
 
 	// Handles different cases properly.
@@ -141,8 +157,13 @@ func newXLObjects(disks []string) (ObjectLayer, error) {
 			return nil, fmt.Errorf("Unable to heal backend %s", err)
 		}
 	case errSomeDiskOffline:
-		// Some disks offline but some report missing format.json.
-		// FIXME.
+		// FIXME: in future.
+		return nil, fmt.Errorf("Unable to initialize format %s and %s", errSomeDiskOffline, errSomeDiskUnformatted)
+	}
+
+	// Runs house keeping code, like t, cleaning up tmp files etc.
+	if err := xlHouseKeeping(storageDisks); err != nil {
+		return nil, err
 	}
 
 	// Load saved XL format.json and validate.
@@ -155,26 +176,27 @@ func newXLObjects(disks []string) (ObjectLayer, error) {
 	// Calculate data and parity blocks.
 	dataBlocks, parityBlocks := len(newPosixDisks)/2, len(newPosixDisks)/2
 
+	// Initialize object cache.
+	objCache := objcache.New(globalMaxCacheSize, globalCacheExpiry)
+
+	// Initialize list pool.
+	listPool := newTreeWalkPool(globalLookupTimeout)
+
 	// Initialize xl objects.
 	xl := xlObjects{
-		physicalDisks: disks,
-		storageDisks:  newPosixDisks,
-		dataBlocks:    dataBlocks,
-		parityBlocks:  parityBlocks,
-		listPool:      newTreeWalkerPool(globalLookupTimeout),
+		physicalDisks:   disks,
+		storageDisks:    newPosixDisks,
+		dataBlocks:      dataBlocks,
+		parityBlocks:    parityBlocks,
+		listPool:        listPool,
+		objCache:        objCache,
+		objCacheEnabled: globalMaxCacheSize > 0,
 	}
 
 	// Figure out read and write quorum based on number of storage disks.
-	// Read quorum should be always N/2 + 1 (due to Vandermonde matrix
-	// erasure requirements)
+	// READ and WRITE quorum is always set to (N/2 + 1) number of disks.
 	xl.readQuorum = len(xl.storageDisks)/2 + 1
-
-	// Write quorum is assumed if we have total disks + 3
-	// parity. (Need to discuss this again)
-	xl.writeQuorum = len(xl.storageDisks)/2 + 3
-	if xl.writeQuorum > len(xl.storageDisks) {
-		xl.writeQuorum = len(xl.storageDisks)
-	}
+	xl.writeQuorum = len(xl.storageDisks)/2 + 1
 
 	// Return successfully initialized object layer.
 	return xl, nil

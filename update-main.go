@@ -88,8 +88,7 @@ func (u updateMessage) String() string {
 		updateMessage := color.New(color.FgGreen, color.Bold).SprintfFunc()
 		return updateMessage("You are already running the most recent version of ‘minio’.")
 	}
-	msg, err := colorizeUpdateMessage(u.Download)
-	fatalIf(err, "Unable to colorize update notice ‘"+msg+"’.")
+	msg := colorizeUpdateMessage(u.Download)
 	return msg
 }
 
@@ -156,9 +155,9 @@ func getReleaseUpdate(updateURL string, noError bool) updateMessage {
 		Version:  minioVersion,
 	}
 
-	// Instantiate a new client with 1 sec timeout.
+	// Instantiate a new client with 3 sec timeout.
 	client := &http.Client{
-		Timeout: 1 * time.Millisecond,
+		Timeout: 3 * time.Second,
 	}
 
 	// Fetch new update.

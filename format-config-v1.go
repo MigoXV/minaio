@@ -22,8 +22,6 @@ import (
 	"fmt"
 	"strings"
 	"sync"
-
-	"github.com/skyrings/skyring-common/tools/uuid"
 )
 
 // fsFormat - structure holding 'fs' format.
@@ -107,31 +105,41 @@ else // No healing at this point forward, some disks are offline or dead.
 fi
 */
 
+// error returned when some disks are found to be unformatted.
 var errSomeDiskUnformatted = errors.New("some disks are found to be unformatted")
+
+// error returned when some disks are offline.
 var errSomeDiskOffline = errors.New("some disks are offline")
 
+// errDiskOrderMismatch - returned when disk UUID is not in consistent JBOD order.
+var errDiskOrderMismatch = errors.New("disk order mismatch")
+
 // Returns error slice into understandable errors.
-func reduceFormatErrs(errs []error, diskCount int) error {
+func reduceFormatErrs(errs []error, diskCount int) (err error) {
 	var errUnformattedDiskCount = 0
 	var errDiskNotFoundCount = 0
-	for _, err := range errs {
-		if err == errUnformattedDisk {
+	for _, dErr := range errs {
+		if dErr == errUnformattedDisk {
 			errUnformattedDiskCount++
-		} else if err == errDiskNotFound {
+		} else if dErr == errDiskNotFound {
 			errDiskNotFoundCount++
 		}
 	}
-	// Returns errUnformattedDisk if all disks report unFormattedDisk.
-	if errUnformattedDiskCount == diskCount {
+	// Unformatted disks found, we need to figure out if any disks are offline.
+	if errUnformattedDiskCount > 0 {
+		// Returns errUnformattedDisk if all disks report unFormattedDisk.
+		if errUnformattedDiskCount < diskCount {
+			if errDiskNotFoundCount > 0 {
+				// Only some disks are fresh but some disks are offline as well.
+				return errSomeDiskOffline
+			}
+			// Some disks are fresh disks an unformatted, not disks are offline.
+			return errSomeDiskUnformatted
+		}
+		// All disks returned unformatted, all disks must be fresh.
 		return errUnformattedDisk
-	} else if errUnformattedDiskCount < diskCount && errDiskNotFoundCount == 0 {
-		// Only some disks return unFormattedDisk and all disks are online.
-		return errSomeDiskUnformatted
-	} else if errUnformattedDiskCount < diskCount && errDiskNotFoundCount > 0 {
-		// Only some disks return unFormattedDisk and some disks are
-		// offline as well.
-		return errSomeDiskOffline
 	}
+	// No unformatted disks found no need to handle disk not found case, return success here.
 	return nil
 }
 
@@ -148,6 +156,10 @@ func loadAllFormats(bootstrapDisks []StorageAPI) ([]*formatConfigV1, []error) {
 
 	// Make a volume entry on all underlying storage disks.
 	for index, disk := range bootstrapDisks {
+		if disk == nil {
+			sErrs[index] = errDiskNotFound
+			continue
+		}
 		wg.Add(1)
 		// Make a volume inside a go-routine.
 		go func(index int, disk StorageAPI) {
@@ -224,33 +236,59 @@ func genericFormatCheck(formatConfigs []*formatConfigV1, sErrs []error) (err err
 	return nil
 }
 
+// isSavedUUIDInOrder - validates if disk uuid is present and valid in all
+// available format config JBOD. This function also validates if the disk UUID
+// is always available on all JBOD under the same order.
+func isSavedUUIDInOrder(uuid string, formatConfigs []*formatConfigV1) bool {
+	var orderIndexes []int
+	// Validate each for format.json for relevant uuid.
+	for _, formatConfig := range formatConfigs {
+		if formatConfig == nil {
+			continue
+		}
+		// Validate if UUID is present in JBOD.
+		uuidIndex := findDiskIndex(uuid, formatConfig.XL.JBOD)
+		if uuidIndex == -1 {
+			// UUID not found.
+			errorIf(errDiskNotFound, "Disk %s not found in JBOD list", uuid)
+			return false
+		}
+		// Save the position of UUID present in JBOD.
+		orderIndexes = append(orderIndexes, uuidIndex+1)
+	}
+	// Once uuid is found, verify if the uuid
+	// present in same order across all format configs.
+	prevOrderIndex := orderIndexes[0]
+	for _, orderIndex := range orderIndexes {
+		if prevOrderIndex != orderIndex {
+			errorIf(errDiskOrderMismatch, "Disk %s is in wrong order wanted %d, saw %d ", uuid, prevOrderIndex, orderIndex)
+			return false
+		}
+	}
+	// Returns success, when we have verified if uuid
+	// is consistent and valid across all format configs.
+	return true
+}
+
 // checkDisksConsistency - checks if all disks are consistent with all JBOD entries on all disks.
 func checkDisksConsistency(formatConfigs []*formatConfigV1) error {
 	var disks = make([]string, len(formatConfigs))
-	var disksFound = make(map[string]bool)
 	// Collect currently available disk uuids.
 	for index, formatConfig := range formatConfigs {
 		if formatConfig == nil {
+			disks[index] = ""
 			continue
 		}
 		disks[index] = formatConfig.XL.Disk
 	}
 	// Validate collected uuids and verify JBOD.
-	for index, uuid := range disks {
+	for _, uuid := range disks {
 		if uuid == "" {
 			continue
 		}
-		var formatConfig = formatConfigs[index]
-		for _, savedUUID := range formatConfig.XL.JBOD {
-			if savedUUID == uuid {
-				disksFound[uuid] = true
-			}
-		}
-	}
-	// Check if all disks are found.
-	for _, value := range disksFound {
-		if !value {
-			return errors.New("Some disks not found in JBOD.")
+		// Is uuid present on all JBOD ?.
+		if !isSavedUUIDInOrder(uuid, formatConfigs) {
+			return fmt.Errorf("%s disk not found in JBOD", uuid)
 		}
 	}
 	return nil
@@ -258,16 +296,15 @@ func checkDisksConsistency(formatConfigs []*formatConfigV1) error {
 
 // checkJBODConsistency - validate xl jbod order if they are consistent.
 func checkJBODConsistency(formatConfigs []*formatConfigV1) error {
-	var firstJBOD []string
+	var jbodStr string
 	// Extract first valid JBOD.
 	for _, format := range formatConfigs {
 		if format == nil {
 			continue
 		}
-		firstJBOD = format.XL.JBOD
+		jbodStr = strings.Join(format.XL.JBOD, ".")
 		break
 	}
-	jbodStr := strings.Join(firstJBOD, ".")
 	for _, format := range formatConfigs {
 		if format == nil {
 			continue
@@ -280,7 +317,8 @@ func checkJBODConsistency(formatConfigs []*formatConfigV1) error {
 	return nil
 }
 
-func findIndex(disk string, jbod []string) int {
+// findDiskIndex returns position of disk in JBOD.
+func findDiskIndex(disk string, jbod []string) int {
 	for index, uuid := range jbod {
 		if uuid == disk {
 			return index
@@ -305,7 +343,7 @@ func reorderDisks(bootstrapDisks []StorageAPI, formatConfigs []*formatConfigV1) 
 		if format == nil {
 			continue
 		}
-		jIndex := findIndex(format.XL.Disk, savedJBOD)
+		jIndex := findDiskIndex(format.XL.Disk, savedJBOD)
 		if jIndex == -1 {
 			return nil, errors.New("Unrecognized uuid " + format.XL.Disk + " found")
 		}
@@ -314,10 +352,9 @@ func reorderDisks(bootstrapDisks []StorageAPI, formatConfigs []*formatConfigV1) 
 	return newDisks, nil
 }
 
-// loadFormat - load format from disk.
+// loadFormat - loads format.json from disk.
 func loadFormat(disk StorageAPI) (format *formatConfigV1, err error) {
-	var buffer []byte
-	buffer, err = readAll(disk, minioMetaBucket, formatConfigFile)
+	buf, err := disk.ReadAll(minioMetaBucket, formatConfigFile)
 	if err != nil {
 		// 'file not found' and 'volume not found' as
 		// same. 'volume not found' usually means its a fresh disk.
@@ -336,31 +373,59 @@ func loadFormat(disk StorageAPI) (format *formatConfigV1, err error) {
 		}
 		return nil, err
 	}
+
+	// Try to decode format json into formatConfigV1 struct.
 	format = &formatConfigV1{}
-	err = json.Unmarshal(buffer, format)
-	if err != nil {
+	if err = json.Unmarshal(buf, format); err != nil {
 		return nil, err
 	}
+
+	// Success.
 	return format, nil
+}
+
+// isFormatNotFound - returns true if all `format.json` are not
+// found on all disks.
+func isFormatNotFound(formats []*formatConfigV1) bool {
+	for _, format := range formats {
+		// One of the `format.json` is found.
+		if format != nil {
+			return false
+		}
+	}
+	// All format.json missing, success.
+	return true
+}
+
+// isFormatFound - returns true if all input formats are found on
+// all disks.
+func isFormatFound(formats []*formatConfigV1) bool {
+	for _, format := range formats {
+		// One of `format.json` is not found.
+		if format == nil {
+			return false
+		}
+	}
+	// All format.json present, success.
+	return true
 }
 
 // Heals any missing format.json on the drives. Returns error only for unexpected errors
 // as regular errors can be ignored since there might be enough quorum to be operational.
-func healFormatXL(bootstrapDisks []StorageAPI) error {
-	needHeal := make([]bool, len(bootstrapDisks)) // Slice indicating which drives needs healing.
-
-	formatConfigs := make([]*formatConfigV1, len(bootstrapDisks))
+func healFormatXL(storageDisks []StorageAPI) error {
+	formatConfigs := make([]*formatConfigV1, len(storageDisks))
 	var referenceConfig *formatConfigV1
-	successCount := 0        // Tracks if we have successfully loaded all `format.json` from all disks.
-	formatNotFoundCount := 0 // Tracks if we `format.json` is not found on all disks.
 	// Loads `format.json` from all disks.
-	for index, disk := range bootstrapDisks {
+	for index, disk := range storageDisks {
+		// Disk not found or ignored is a valid case.
+		if disk == nil {
+			// Proceed without healing.
+			return nil
+		}
 		formatXL, err := loadFormat(disk)
 		if err != nil {
 			if err == errUnformattedDisk {
 				// format.json is missing, should be healed.
-				needHeal[index] = true
-				formatNotFoundCount++
 				continue
 			} else if err == errDiskNotFound { // Is a valid case we
 				// can proceed without healing.
@@ -370,16 +435,16 @@ func healFormatXL(bootstrapDisks []StorageAPI) error {
 			return err
 		} // Success.
 		formatConfigs[index] = formatXL
-		successCount++
 	}
 	// All `format.json` has been read successfully, previously completed.
-	if successCount == len(bootstrapDisks) {
+	if isFormatFound(formatConfigs) {
 		// Return success.
 		return nil
 	}
+
 	// All disks are fresh, format.json will be written by initFormatXL()
-	if formatNotFoundCount == len(bootstrapDisks) {
-		return initFormatXL(bootstrapDisks)
+	if isFormatNotFound(formatConfigs) {
+		return initFormatXL(storageDisks)
 	}
 	// Validate format configs for consistency in JBOD and disks.
 	if err := checkFormatXL(formatConfigs); err != nil {
@@ -397,68 +462,40 @@ func healFormatXL(bootstrapDisks []StorageAPI) error {
 		}
 	}
 
-	uuidUsage := make([]struct {
-		uuid  string // Disk uuid
-		inUse bool   // indicates if the uuid is used by
-		// any disk
-	}, len(bootstrapDisks))
+	// Collect new format configs.
+	var newFormatConfigs = make([]*formatConfigV1, len(storageDisks))
 
-	// Returns any unused drive UUID.
-	getUnusedUUID := func() string {
-		for index := range uuidUsage {
-			if !uuidUsage[index].inUse {
-				uuidUsage[index].inUse = true
-				return uuidUsage[index].uuid
-			}
-		}
-		return ""
-	}
+	// Collect new JBOD.
+	newJBOD := referenceConfig.XL.JBOD
 
-	// From reference config update UUID's not be in use.
-	for index, diskUUID := range referenceConfig.XL.JBOD {
-		uuidUsage[index].uuid = diskUUID
-		uuidUsage[index].inUse = false
-	}
-
-	// For all config formats validate if they are in use and
-	// update the uuidUsage values.
-	for _, config := range formatConfigs {
-		if config == nil {
-			continue
-		}
-		for index := range uuidUsage {
-			if config.XL.Disk == uuidUsage[index].uuid {
-				uuidUsage[index].inUse = true
-				break
-			}
-		}
-	}
 	// This section heals the format.json and updates the fresh disks
 	// by apply a new UUID for all the fresh disks.
-	for index, heal := range needHeal {
-		if !heal {
+	for index, format := range formatConfigs {
+		if format == nil {
+			newJBOD[index] = getUUID()
+		}
+	}
+	// Collect new format configs that need to be written.
+	for index, format := range formatConfigs {
+		if format == nil {
+			config := &formatConfigV1{
+				Version: referenceConfig.Version,
+				Format:  referenceConfig.Format,
+				XL: &xlFormat{
+					Version: referenceConfig.XL.Version,
+					Disk:    newJBOD[index],
+					JBOD:    newJBOD,
+				},
+			}
+			newFormatConfigs[index] = config
 			continue
 		}
-		config := &formatConfigV1{}
-		*config = *referenceConfig
-		config.XL.Disk = getUnusedUUID()
-		if config.XL.Disk == "" {
-			// getUnusedUUID() should have
-			// returned an unused uuid, it
-			// is an unexpected error.
-			return errUnexpected
-		}
-
-		formatBytes, err := json.Marshal(config)
-		if err != nil {
-			return err
-		}
-		// Fresh disk without format.json
-		_, _ = bootstrapDisks[index].AppendFile(minioMetaBucket, formatConfigFile, formatBytes)
-		// Ignore any error from AppendFile() as
-		// quorum might still be there to be operational.
+		newFormatConfigs[index] = format
+		newFormatConfigs[index].XL.JBOD = newJBOD
+		newFormatConfigs[index].XL.Disk = newJBOD[index]
 	}
-	return nil
+	// Save new `format.json` across all disks.
+	return saveFormatXL(storageDisks, newFormatConfigs)
 }
 
 // loadFormatXL - loads XL `format.json` and returns back properly
@@ -470,6 +507,10 @@ func loadFormatXL(bootstrapDisks []StorageAPI) (disks []StorageAPI, err error) {
 
 	// Try to load `format.json` bootstrap disks.
 	for index, disk := range bootstrapDisks {
+		if disk == nil {
+			diskNotFoundCount++
+			continue
+		}
 		var formatXL *formatConfigV1
 		formatXL, err = loadFormat(disk)
 		if err != nil {
@@ -486,15 +527,12 @@ func loadFormatXL(bootstrapDisks []StorageAPI) (disks []StorageAPI, err error) {
 		formatConfigs[index] = formatXL
 	}
 
-	// If all disks indicate that 'format.json' is not available
-	// return 'errUnformattedDisk'.
-	if unformattedDisksFoundCnt == len(bootstrapDisks) {
+	// If all disks indicate that 'format.json' is not available return 'errUnformattedDisk'.
+	if unformattedDisksFoundCnt > len(bootstrapDisks)-(len(bootstrapDisks)/2+1) {
 		return nil, errUnformattedDisk
 	} else if diskNotFoundCount == len(bootstrapDisks) {
 		return nil, errDiskNotFound
 	} else if diskNotFoundCount > len(bootstrapDisks)-(len(bootstrapDisks)/2+1) {
-		return nil, errXLReadQuorum
-	} else if unformattedDisksFoundCnt > len(bootstrapDisks)-(len(bootstrapDisks)/2+1) {
 		return nil, errXLReadQuorum
 	}
 
@@ -532,57 +570,91 @@ func checkFormatXL(formatConfigs []*formatConfigV1) error {
 	return checkDisksConsistency(formatConfigs)
 }
 
-// initFormatXL - save XL format configuration on all disks.
-func initFormatXL(storageDisks []StorageAPI) (err error) {
-	var (
-		jbod             = make([]string, len(storageDisks))
-		formats          = make([]*formatConfigV1, len(storageDisks))
-		saveFormatErrCnt = 0
-	)
+// saveFormatXL - populates `format.json` on disks in its order.
+func saveFormatXL(storageDisks []StorageAPI, formats []*formatConfigV1) error {
+	var errs = make([]error, len(storageDisks))
+	var wg = &sync.WaitGroup{}
+	// Write `format.json` to all disks.
 	for index, disk := range storageDisks {
-		if err = disk.MakeVol(minioMetaBucket); err != nil {
-			if err != errVolumeExists {
-				saveFormatErrCnt++
-				// Check for write quorum.
-				if saveFormatErrCnt <= len(storageDisks)-(len(storageDisks)/2+3) {
-					continue
-				}
-				return errXLWriteQuorum
-			}
+		if disk == nil {
+			continue
 		}
-		var u *uuid.UUID
-		u, err = uuid.New()
-		if err != nil {
-			saveFormatErrCnt++
-			// Check for write quorum.
-			if saveFormatErrCnt <= len(storageDisks)-(len(storageDisks)/2+3) {
-				continue
+		wg.Add(1)
+		go func(index int, disk StorageAPI, format *formatConfigV1) {
+			defer wg.Done()
+
+			// Marshal and write to disk.
+			formatBytes, err := json.Marshal(format)
+			if err != nil {
+				errs[index] = err
+				return
 			}
+
+			// Purge any existing temporary file, okay to ignore errors here.
+			disk.DeleteFile(minioMetaBucket, formatConfigFileTmp)
+
+			// Append file `format.json.tmp`.
+			if err = disk.AppendFile(minioMetaBucket, formatConfigFileTmp, formatBytes); err != nil {
+				errs[index] = err
+				return
+			}
+			// Rename file `format.json.tmp` --> `format.json`.
+			if err = disk.RenameFile(minioMetaBucket, formatConfigFileTmp, minioMetaBucket, formatConfigFile); err != nil {
+				errs[index] = err
+				return
+			}
+		}(index, disk, formats[index])
+	}
+
+	// Wait for the routines to finish.
+	wg.Wait()
+
+	// Validate if we encountered any errors, return quickly.
+	for _, err := range errs {
+		if err != nil {
+			// Failure.
 			return err
 		}
+	}
+
+	// Success.
+	return nil
+}
+
+// initFormatXL - save XL format configuration on all disks.
+func initFormatXL(storageDisks []StorageAPI) (err error) {
+	// Initialize jbods.
+	var jbod = make([]string, len(storageDisks))
+
+	// Initialize formats.
+	var formats = make([]*formatConfigV1, len(storageDisks))
+
+	// Initialize `format.json`.
+	for index, disk := range storageDisks {
+		if disk == nil {
+			continue
+		}
+		// Allocate format config.
 		formats[index] = &formatConfigV1{
 			Version: "1",
 			Format:  "xl",
 			XL: &xlFormat{
 				Version: "1",
-				Disk:    u.String(),
+				Disk:    getUUID(),
 			},
 		}
 		jbod[index] = formats[index].XL.Disk
 	}
+
+	// Update the jbod entries.
 	for index, disk := range storageDisks {
+		if disk == nil {
+			continue
+		}
+		// Save jbod.
 		formats[index].XL.JBOD = jbod
-		formatBytes, err := json.Marshal(formats[index])
-		if err != nil {
-			return err
-		}
-		n, err := disk.AppendFile(minioMetaBucket, formatConfigFile, formatBytes)
-		if err != nil {
-			return err
-		}
-		if n != int64(len(formatBytes)) {
-			return errUnexpected
-		}
 	}
-	return nil
+
+	// Save formats `format.json` across all disks.
+	return saveFormatXL(storageDisks, formats)
 }

@@ -21,6 +21,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"io"
+	"io/ioutil"
 	"path"
 	"path/filepath"
 	"strings"
@@ -68,7 +69,10 @@ func (xl xlObjects) listMultipartUploads(bucket, prefix, keyMarker, uploadIDMark
 				continue
 			}
 			uploads, _, err = listMultipartUploadIDs(bucket, keyMarker, uploadIDMarker, maxUploads, disk)
-			if err == errDiskNotFound {
+			if err == nil {
+				break
+			}
+			if isErrIgnored(err, objMetadataOpIgnoredErrs) {
 				continue
 			}
 			break
@@ -79,12 +83,15 @@ func (xl xlObjects) listMultipartUploads(bucket, prefix, keyMarker, uploadIDMark
 		}
 		maxUploads = maxUploads - len(uploads)
 	}
+	var walkerCh chan treeWalkResult
+	var walkerDoneCh chan struct{}
 	// Validate if we need to list further depending on maxUploads.
 	if maxUploads > 0 {
-		walkerCh, walkerDoneCh := xl.listPool.Release(listParams{minioMetaBucket, recursive, multipartMarkerPath, multipartPrefixPath})
+		walkerCh, walkerDoneCh = xl.listPool.Release(listParams{minioMetaBucket, recursive, multipartMarkerPath, multipartPrefixPath})
 		if walkerCh == nil {
 			walkerDoneCh = make(chan struct{})
-			walkerCh = xl.startTreeWalk(minioMetaBucket, multipartPrefixPath, multipartMarkerPath, recursive, xl.isMultipartUpload, walkerDoneCh)
+			listDir := listDirFactory(xl.isMultipartUpload, xl.getLoadBalancedQuorumDisks()...)
+			walkerCh = startTreeWalk(minioMetaBucket, multipartPrefixPath, multipartMarkerPath, recursive, listDir, walkerDoneCh)
 		}
 		// Collect uploads until we have reached maxUploads count to 0.
 		for maxUploads > 0 {
@@ -97,7 +104,7 @@ func (xl xlObjects) listMultipartUploads(bucket, prefix, keyMarker, uploadIDMark
 			// For any walk error return right away.
 			if walkResult.err != nil {
 				// File not found or Disk not found is a valid case.
-				if walkResult.err == errFileNotFound || walkResult.err == errDiskNotFound {
+				if isErrIgnored(walkResult.err, walkResultIgnoredErrs) {
 					continue
 				}
 				return ListMultipartsInfo{}, err
@@ -127,14 +134,17 @@ func (xl xlObjects) listMultipartUploads(bucket, prefix, keyMarker, uploadIDMark
 					continue
 				}
 				newUploads, end, err = listMultipartUploadIDs(bucket, entry, uploadIDMarker, maxUploads, disk)
-				if err == errDiskNotFound {
+				if err == nil {
+					break
+				}
+				if isErrIgnored(err, objMetadataOpIgnoredErrs) {
 					continue
 				}
 				break
 			}
 			nsMutex.RUnlock(minioMetaBucket, pathJoin(mpartMetaPrefix, bucket, entry))
 			if err != nil {
-				if err == errFileNotFound || walkResult.err == errDiskNotFound {
+				if isErrIgnored(err, walkResultIgnoredErrs) {
 					continue
 				}
 				return ListMultipartsInfo{}, err
@@ -164,6 +174,13 @@ func (xl xlObjects) listMultipartUploads(bucket, prefix, keyMarker, uploadIDMark
 		result.NextKeyMarker = objectName
 		result.NextUploadIDMarker = uploadID
 	}
+
+	if !eof {
+		// Save the go-routine state in the pool so that it can continue from where it left off on
+		// the next request.
+		xl.listPool.Set(listParams{bucket, recursive, result.NextKeyMarker, prefix}, walkerCh, walkerDoneCh)
+	}
+
 	result.IsTruncated = !eof
 	// Result is not truncated, reset the markers.
 	if !result.IsTruncated {
@@ -236,7 +253,7 @@ func (xl xlObjects) ListMultipartUploads(bucket, prefix, keyMarker, uploadIDMark
 // all the disks. `uploads.json` carries metadata regarding on going
 // multipart operation on the object.
 func (xl xlObjects) newMultipartUpload(bucket string, object string, meta map[string]string) (uploadID string, err error) {
-	xlMeta := newXLMetaV1(xl.dataBlocks, xl.parityBlocks)
+	xlMeta := newXLMetaV1(object, xl.dataBlocks, xl.parityBlocks)
 	// If not set default to "application/octet-stream"
 	if meta["content-type"] == "" {
 		contentType := "application/octet-stream"
@@ -249,7 +266,6 @@ func (xl xlObjects) newMultipartUpload(bucket string, object string, meta map[st
 		meta["content-type"] = contentType
 	}
 	xlMeta.Stat.ModTime = time.Now().UTC()
-	xlMeta.Stat.Version = 1
 	xlMeta.Meta = meta
 
 	// This lock needs to be held for any changes to the directory contents of ".minio/multipart/object/"
@@ -259,16 +275,16 @@ func (xl xlObjects) newMultipartUpload(bucket string, object string, meta map[st
 	uploadID = getUUID()
 	initiated := time.Now().UTC()
 	// Create 'uploads.json'
-	if err = writeUploadJSON(bucket, object, uploadID, initiated, xl.storageDisks...); err != nil {
+	if err = xl.writeUploadJSON(bucket, object, uploadID, initiated); err != nil {
 		return "", err
 	}
 	uploadIDPath := path.Join(mpartMetaPrefix, bucket, object, uploadID)
 	tempUploadIDPath := path.Join(tmpMetaPrefix, uploadID)
 	// Write updated `xl.json` to all disks.
-	if err = xl.writeSameXLMetadata(minioMetaBucket, tempUploadIDPath, xlMeta); err != nil {
+	if err = writeSameXLMetadata(xl.storageDisks, minioMetaBucket, tempUploadIDPath, xlMeta, xl.writeQuorum, xl.readQuorum); err != nil {
 		return "", toObjectErr(err, minioMetaBucket, tempUploadIDPath)
 	}
-	rErr := xl.renameObject(minioMetaBucket, tempUploadIDPath, minioMetaBucket, uploadIDPath)
+	rErr := renameObject(xl.storageDisks, minioMetaBucket, tempUploadIDPath, minioMetaBucket, uploadIDPath, xl.writeQuorum, xl.readQuorum)
 	if rErr == nil {
 		// Return success.
 		return uploadID, nil
@@ -301,105 +317,6 @@ func (xl xlObjects) NewMultipartUpload(bucket, object string, meta map[string]st
 	return xl.newMultipartUpload(bucket, object, meta)
 }
 
-// putObjectPart - reads incoming data until EOF for the part file on
-// an ongoing multipart transaction. Internally incoming data is
-// erasure coded and written across all disks.
-func (xl xlObjects) putObjectPart(bucket string, object string, uploadID string, partID int, size int64, data io.Reader, md5Hex string) (string, error) {
-	// Hold the lock and start the operation.
-	uploadIDPath := pathJoin(mpartMetaPrefix, bucket, object, uploadID)
-	nsMutex.Lock(minioMetaBucket, uploadIDPath)
-	defer nsMutex.Unlock(minioMetaBucket, uploadIDPath)
-
-	if !xl.isUploadIDExists(bucket, object, uploadID) {
-		return "", InvalidUploadID{UploadID: uploadID}
-	}
-
-	// Read metadata associated with the object from all disks.
-	partsMetadata, errs := xl.readAllXLMetadata(minioMetaBucket, uploadIDPath)
-
-	// List all online disks.
-	onlineDisks, higherVersion, err := xl.listOnlineDisks(partsMetadata, errs)
-	if err != nil {
-		return "", toObjectErr(err, bucket, object)
-	}
-
-	// Pick one from the first valid metadata.
-	xlMeta := pickValidXLMeta(partsMetadata)
-
-	partSuffix := fmt.Sprintf("object%d", partID)
-	tmpPartPath := path.Join(tmpMetaPrefix, uploadID, partSuffix)
-
-	// Initialize md5 writer.
-	md5Writer := md5.New()
-
-	// Construct a tee reader for md5sum.
-	teeReader := io.TeeReader(data, md5Writer)
-
-	// Collect all the previous erasure infos across the disk.
-	var eInfos []erasureInfo
-	for index := range onlineDisks {
-		eInfos = append(eInfos, partsMetadata[index].Erasure)
-	}
-
-	// Erasure code data and write across all disks.
-	newEInfos, n, err := erasureCreateFile(onlineDisks, minioMetaBucket, tmpPartPath, partSuffix, teeReader, eInfos)
-	if err != nil {
-		return "", toObjectErr(err, minioMetaBucket, tmpPartPath)
-	}
-	if size == -1 {
-		size = n
-	}
-	// Calculate new md5sum.
-	newMD5Hex := hex.EncodeToString(md5Writer.Sum(nil))
-	if md5Hex != "" {
-		if newMD5Hex != md5Hex {
-			// MD5 mismatch, delete the temporary object.
-			xl.deleteObject(minioMetaBucket, tmpPartPath)
-			// Returns md5 mismatch.
-			return "", BadDigest{md5Hex, newMD5Hex}
-		}
-	}
-
-	// Validates if upload ID exists again.
-	if !xl.isUploadIDExists(bucket, object, uploadID) {
-		return "", InvalidUploadID{UploadID: uploadID}
-	}
-
-	// Rename temporary part file to its final location.
-	partPath := path.Join(uploadIDPath, partSuffix)
-	err = xl.renameObject(minioMetaBucket, tmpPartPath, minioMetaBucket, partPath)
-	if err != nil {
-		return "", toObjectErr(err, minioMetaBucket, partPath)
-	}
-
-	// Once part is successfully committed, proceed with updating XL metadata.
-	xlMeta.Stat.Version = higherVersion
-	// Add the current part.
-	xlMeta.AddObjectPart(partID, partSuffix, newMD5Hex, size)
-
-	// Update `xl.json` content for each disks.
-	for index := range partsMetadata {
-		partsMetadata[index].Parts = xlMeta.Parts
-		partsMetadata[index].Erasure = newEInfos[index]
-	}
-
-	// Write all the checksum metadata.
-	tempUploadIDPath := path.Join(tmpMetaPrefix, uploadID)
-
-	// Writes a unique `xl.json` each disk carrying new checksum
-	// related information.
-	if err = xl.writeUniqueXLMetadata(minioMetaBucket, tempUploadIDPath, partsMetadata); err != nil {
-		return "", toObjectErr(err, minioMetaBucket, tempUploadIDPath)
-	}
-	rErr := xl.renameXLMetadata(minioMetaBucket, tempUploadIDPath, minioMetaBucket, uploadIDPath)
-	if rErr != nil {
-		return "", toObjectErr(rErr, minioMetaBucket, uploadIDPath)
-	}
-
-	// Return success.
-	return newMD5Hex, nil
-}
-
 // PutObjectPart - reads incoming stream and internally erasure codes
 // them. This call is similar to single put operation but it is part
 // of the multipart transcation.
@@ -417,7 +334,162 @@ func (xl xlObjects) PutObjectPart(bucket, object, uploadID string, partID int, s
 	if !IsValidObjectName(object) {
 		return "", ObjectNameInvalid{Bucket: bucket, Object: object}
 	}
-	return xl.putObjectPart(bucket, object, uploadID, partID, size, data, md5Hex)
+
+	var partsMetadata []xlMetaV1
+	var errs []error
+	uploadIDPath := pathJoin(mpartMetaPrefix, bucket, object, uploadID)
+	nsMutex.RLock(minioMetaBucket, uploadIDPath)
+	// Validates if upload ID exists.
+	if !xl.isUploadIDExists(bucket, object, uploadID) {
+		nsMutex.RUnlock(minioMetaBucket, uploadIDPath)
+		return "", InvalidUploadID{UploadID: uploadID}
+	}
+	// Read metadata associated with the object from all disks.
+	partsMetadata, errs = readAllXLMetadata(xl.storageDisks, minioMetaBucket,
+		uploadIDPath)
+	if !isDiskQuorum(errs, xl.writeQuorum) {
+		nsMutex.RUnlock(minioMetaBucket, uploadIDPath)
+		return "", toObjectErr(errXLWriteQuorum, bucket, object)
+	}
+	nsMutex.RUnlock(minioMetaBucket, uploadIDPath)
+
+	// List all online disks.
+	onlineDisks, _ := xl.listOnlineDisks(partsMetadata, errs)
+
+	// Pick one from the first valid metadata.
+	xlMeta := pickValidXLMeta(partsMetadata)
+
+	// Need a unique name for the part being written in minioMetaBucket to
+	// accommodate concurrent PutObjectPart requests
+
+	partSuffix := fmt.Sprintf("part.%d", partID)
+	tmpSuffix := getUUID()
+	tmpPartPath := path.Join(tmpMetaPrefix, tmpSuffix)
+
+	// Initialize md5 writer.
+	md5Writer := md5.New()
+
+	// Limit the reader to its provided size > 0.
+	if size > 0 {
+		// This is done so that we can avoid erroneous clients sending
+		// more data than the set content size.
+		data = io.LimitReader(data, size)
+	} // else we read till EOF.
+
+	// Construct a tee reader for md5sum.
+	teeReader := io.TeeReader(data, md5Writer)
+
+	// Collect all the previous erasure infos across the disk.
+	var eInfos []erasureInfo
+	for index := range onlineDisks {
+		eInfos = append(eInfos, partsMetadata[index].Erasure)
+	}
+
+	// Erasure code data and write across all disks.
+	newEInfos, sizeWritten, err := erasureCreateFile(onlineDisks, minioMetaBucket, tmpPartPath, partSuffix, teeReader, eInfos, xl.writeQuorum)
+	if err != nil {
+		return "", toObjectErr(err, minioMetaBucket, tmpPartPath)
+	}
+
+	// For size == -1, perhaps client is sending in chunked encoding
+	// set the size as size that was actually written.
+	if size == -1 {
+		size = sizeWritten
+	}
+
+	// Validate if payload is valid.
+	if isSignVerify(data) {
+		if err = data.(*signVerifyReader).Verify(); err != nil {
+			// Incoming payload wrong, delete the temporary object.
+			xl.deleteObject(minioMetaBucket, tmpPartPath)
+			// Returns md5 mismatch.
+			return "", toObjectErr(err, bucket, object)
+		}
+	}
+
+	// Calculate new md5sum.
+	newMD5Hex := hex.EncodeToString(md5Writer.Sum(nil))
+	if md5Hex != "" {
+		if newMD5Hex != md5Hex {
+			// MD5 mismatch, delete the temporary object.
+			xl.deleteObject(minioMetaBucket, tmpPartPath)
+			// Returns md5 mismatch.
+			return "", BadDigest{md5Hex, newMD5Hex}
+		}
+	}
+
+	nsMutex.Lock(minioMetaBucket, uploadIDPath)
+	defer nsMutex.Unlock(minioMetaBucket, uploadIDPath)
+
+	// Validates if upload ID exists again.
+	if !xl.isUploadIDExists(bucket, object, uploadID) {
+		return "", InvalidUploadID{UploadID: uploadID}
+	}
+
+	// Rename temporary part file to its final location.
+	partPath := path.Join(uploadIDPath, partSuffix)
+	err = renamePart(onlineDisks, minioMetaBucket, tmpPartPath, minioMetaBucket, partPath, xl.writeQuorum, xl.readQuorum)
+	if err != nil {
+		return "", toObjectErr(err, minioMetaBucket, partPath)
+	}
+
+	// Read metadata (again) associated with the object from all disks.
+	partsMetadata, errs = readAllXLMetadata(onlineDisks, minioMetaBucket, uploadIDPath)
+	if !isDiskQuorum(errs, xl.writeQuorum) {
+		return "", toObjectErr(errXLWriteQuorum, bucket, object)
+	}
+
+	var updatedEInfos []erasureInfo
+	for index := range partsMetadata {
+		updatedEInfos = append(updatedEInfos, partsMetadata[index].Erasure)
+	}
+
+	for index, eInfo := range newEInfos {
+		if eInfo.IsValid() {
+			// Use a map to find union of checksums of parts that
+			// we concurrently written and committed before this
+			// part. N B For a different, concurrent upload of the
+			// same part, the last written content remains.
+			finalChecksums := unionChecksumInfos(newEInfos[index].Checksum, updatedEInfos[index].Checksum, partSuffix)
+			updatedEInfos[index] = eInfo
+			updatedEInfos[index].Checksum = finalChecksums
+		}
+	}
+
+	// Pick one from the first valid metadata.
+	xlMeta = pickValidXLMeta(partsMetadata)
+
+	// Get current highest version based on re-read partsMetadata.
+	onlineDisks, _ = xl.listOnlineDisks(partsMetadata, errs)
+
+	// Once part is successfully committed, proceed with updating XL metadata.
+	xlMeta.Stat.ModTime = time.Now().UTC()
+
+	// Add the current part.
+	xlMeta.AddObjectPart(partID, partSuffix, newMD5Hex, size)
+
+	// Update `xl.json` content for each disks.
+	for index := range partsMetadata {
+		partsMetadata[index].Parts = xlMeta.Parts
+		partsMetadata[index].Erasure = updatedEInfos[index]
+	}
+
+	// Write all the checksum metadata.
+	newUUID := getUUID()
+	tempXLMetaPath := path.Join(tmpMetaPrefix, newUUID)
+
+	// Writes a unique `xl.json` each disk carrying new checksum
+	// related information.
+	if err = writeUniqueXLMetadata(onlineDisks, minioMetaBucket, tempXLMetaPath, partsMetadata, xl.writeQuorum, xl.readQuorum); err != nil {
+		return "", toObjectErr(err, minioMetaBucket, tempXLMetaPath)
+	}
+	rErr := commitXLMetadata(onlineDisks, tempXLMetaPath, uploadIDPath, xl.writeQuorum, xl.readQuorum)
+	if rErr != nil {
+		return "", toObjectErr(rErr, minioMetaBucket, uploadIDPath)
+	}
+
+	// Return success.
+	return newMD5Hex, nil
 }
 
 // listObjectParts - wrapper reading `xl.json` for a given object and
@@ -456,11 +528,10 @@ func (xl xlObjects) listObjectParts(bucket, object, uploadID string, partNumberM
 	}
 	count := maxParts
 	for _, part := range parts {
-		partNamePath := path.Join(mpartMetaPrefix, bucket, object, uploadID, part.Name)
 		var fi FileInfo
-		fi, err = xl.statPart(minioMetaBucket, partNamePath)
+		fi, err = xl.statPart(bucket, object, uploadID, part.Name)
 		if err != nil {
-			return ListPartsInfo{}, toObjectErr(err, minioMetaBucket, partNamePath)
+			return ListPartsInfo{}, toObjectErr(err, minioMetaBucket, path.Join(uploadID, part.Name))
 		}
 		result.Parts = append(result.Parts, partInfo{
 			PartNumber:   part.Number,
@@ -553,9 +624,10 @@ func (xl xlObjects) CompleteMultipartUpload(bucket string, object string, upload
 	uploadIDPath := pathJoin(mpartMetaPrefix, bucket, object, uploadID)
 
 	// Read metadata associated with the object from all disks.
-	partsMetadata, errs := xl.readAllXLMetadata(minioMetaBucket, uploadIDPath)
-	if err = xl.reduceError(errs); err != nil {
-		return "", toObjectErr(err, minioMetaBucket, uploadIDPath)
+	partsMetadata, errs := readAllXLMetadata(xl.storageDisks, minioMetaBucket, uploadIDPath)
+	// Do we have writeQuorum?.
+	if !isDiskQuorum(errs, xl.writeQuorum) {
+		return "", toObjectErr(errXLWriteQuorum, bucket, object)
 	}
 
 	// Calculate full object size.
@@ -573,15 +645,30 @@ func (xl xlObjects) CompleteMultipartUpload(bucket string, object string, upload
 	// Validate each part and then commit to disk.
 	for i, part := range parts {
 		partIdx := currentXLMeta.ObjectPartIndex(part.PartNumber)
+		// All parts should have same part number.
 		if partIdx == -1 {
 			return "", InvalidPart{}
 		}
+
+		// All parts should have same ETag as previously generated.
 		if currentXLMeta.Parts[partIdx].ETag != part.ETag {
 			return "", BadDigest{}
 		}
+
 		// All parts except the last part has to be atleast 5MB.
 		if (i < len(parts)-1) && !isMinAllowedPartSize(currentXLMeta.Parts[partIdx].Size) {
-			return "", PartTooSmall{}
+			return "", PartTooSmall{
+				PartNumber: part.PartNumber,
+				PartSize:   currentXLMeta.Parts[partIdx].Size,
+				PartETag:   part.ETag,
+			}
+		}
+
+		// Last part could have been uploaded as 0bytes, do not need
+		// to save it in final `xl.json`.
+		if (i == len(parts)-1) && currentXLMeta.Parts[partIdx].Size == 0 {
+			xlMeta.Parts = xlMeta.Parts[:i] // Skip the part.
+			continue
 		}
 
 		// Save for total object size.
@@ -592,7 +679,7 @@ func (xl xlObjects) CompleteMultipartUpload(bucket string, object string, upload
 			Number: part.PartNumber,
 			ETag:   part.ETag,
 			Size:   currentXLMeta.Parts[partIdx].Size,
-			Name:   fmt.Sprintf("object%d", part.PartNumber),
+			Name:   fmt.Sprintf("part.%d", part.PartNumber),
 		}
 	}
 
@@ -619,25 +706,39 @@ func (xl xlObjects) CompleteMultipartUpload(bucket string, object string, upload
 	}
 
 	// Write unique `xl.json` for each disk.
-	if err = xl.writeUniqueXLMetadata(minioMetaBucket, tempUploadIDPath, partsMetadata); err != nil {
+	if err = writeUniqueXLMetadata(xl.storageDisks, minioMetaBucket, tempUploadIDPath, partsMetadata, xl.writeQuorum, xl.readQuorum); err != nil {
 		return "", toObjectErr(err, minioMetaBucket, tempUploadIDPath)
 	}
-	rErr := xl.renameXLMetadata(minioMetaBucket, tempUploadIDPath, minioMetaBucket, uploadIDPath)
+	rErr := commitXLMetadata(xl.storageDisks, tempUploadIDPath, uploadIDPath, xl.writeQuorum, xl.readQuorum)
 	if rErr != nil {
 		return "", toObjectErr(rErr, minioMetaBucket, uploadIDPath)
 	}
-	// Hold write lock on the destination before rename
+	// Hold write lock on the destination before rename.
 	nsMutex.Lock(bucket, object)
-	defer nsMutex.Unlock(bucket, object)
+	defer func() {
+		// A new complete multipart upload invalidates any
+		// previously cached object in memory.
+		xl.objCache.Delete(path.Join(bucket, object))
+
+		// This lock also protects the cache namespace.
+		nsMutex.Unlock(bucket, object)
+
+		// Prefetch the object from disk by triggerring a fake GetObject call
+		// Unlike a regular single PutObject,  multipart PutObject is comes in
+		// stages and it is harder to cache.
+		go xl.GetObject(bucket, object, 0, objectSize, ioutil.Discard)
+	}()
 
 	// Rename if an object already exists to temporary location.
 	uniqueID := getUUID()
-	err = xl.renameObject(bucket, object, minioMetaBucket, path.Join(tmpMetaPrefix, uniqueID))
-	if err != nil {
-		return "", toObjectErr(err, bucket, object)
+	if xl.isObject(bucket, object) {
+		err = renameObject(xl.storageDisks, bucket, object, minioMetaBucket, path.Join(tmpMetaPrefix, uniqueID), xl.writeQuorum, xl.readQuorum)
+		if err != nil {
+			return "", toObjectErr(err, bucket, object)
+		}
 	}
 
-	// Remove parts that weren't present in CompleteMultipartUpload request
+	// Remove parts that weren't present in CompleteMultipartUpload request.
 	for _, curpart := range currentXLMeta.Parts {
 		if xlMeta.ObjectPartIndex(curpart.Number) == -1 {
 			// Delete the missing part files. e.g,
@@ -651,7 +752,7 @@ func (xl xlObjects) CompleteMultipartUpload(bucket string, object string, upload
 	}
 
 	// Rename the multipart object to final location.
-	if err = xl.renameObject(minioMetaBucket, uploadIDPath, bucket, object); err != nil {
+	if err = renameObject(xl.storageDisks, minioMetaBucket, uploadIDPath, bucket, object, xl.writeQuorum, xl.readQuorum); err != nil {
 		return "", toObjectErr(err, bucket, object)
 	}
 
@@ -672,7 +773,10 @@ func (xl xlObjects) CompleteMultipartUpload(bucket string, object string, upload
 			continue
 		}
 		uploadsJSON, err = readUploadsJSON(bucket, object, disk)
-		if err == errDiskNotFound {
+		if err == nil {
+			break
+		}
+		if isErrIgnored(err, objMetadataOpIgnoredErrs) {
 			continue
 		}
 		break
@@ -687,15 +791,14 @@ func (xl xlObjects) CompleteMultipartUpload(bucket string, object string, upload
 		uploadsJSON.Uploads = append(uploadsJSON.Uploads[:uploadIDIdx], uploadsJSON.Uploads[uploadIDIdx+1:]...)
 	}
 	if len(uploadsJSON.Uploads) > 0 {
-		if err = updateUploadsJSON(bucket, object, uploadsJSON, xl.storageDisks...); err != nil {
+		if err = xl.updateUploadsJSON(bucket, object, uploadsJSON); err != nil {
 			return "", toObjectErr(err, minioMetaBucket, path.Join(mpartMetaPrefix, bucket, object))
 		}
 		// Return success.
 		return s3MD5, nil
 	} // No more pending uploads for the object, proceed to delete
 	// object completely from '.minio/multipart'.
-	err = xl.deleteObject(minioMetaBucket, path.Join(mpartMetaPrefix, bucket, object))
-	if err != nil {
+	if err = xl.deleteObject(minioMetaBucket, path.Join(mpartMetaPrefix, bucket, object)); err != nil {
 		return "", toObjectErr(err, minioMetaBucket, path.Join(mpartMetaPrefix, bucket, object))
 	}
 
@@ -724,7 +827,10 @@ func (xl xlObjects) abortMultipartUpload(bucket, object, uploadID string) (err e
 			continue
 		}
 		uploadsJSON, err = readUploadsJSON(bucket, object, disk)
-		if err == errDiskNotFound {
+		if err == nil {
+			break
+		}
+		if isErrIgnored(err, objMetadataOpIgnoredErrs) {
 			continue
 		}
 		break
@@ -739,7 +845,7 @@ func (xl xlObjects) abortMultipartUpload(bucket, object, uploadID string) (err e
 	if len(uploadsJSON.Uploads) > 0 {
 		// There are pending uploads for the same object, preserve
 		// them update 'uploads.json' in-place.
-		err = updateUploadsJSON(bucket, object, uploadsJSON, xl.storageDisks...)
+		err = xl.updateUploadsJSON(bucket, object, uploadsJSON)
 		if err != nil {
 			return toObjectErr(err, bucket, object)
 		}

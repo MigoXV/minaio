@@ -1,64 +1,105 @@
+/*
+ * Minio Cloud Storage, (C) 2016 Minio, Inc.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
 package main
 
 import (
-	"encoding/json"
-	"path"
 	"sync"
+	"time"
 )
 
-// Get the highest integer from a given integer slice.
-func highestInt(intSlice []int64) (highestInteger int64) {
-	highestInteger = int64(1)
-	for _, integer := range intSlice {
-		if highestInteger < integer {
-			highestInteger = integer
+// commonTime returns a maximally occurring time from a list of time.
+func commonTime(modTimes []time.Time) (modTime time.Time) {
+	var maxima int // Counter for remembering max occurrence of elements.
+	timeOccurenceMap := make(map[time.Time]int)
+	// Ignore the uuid sentinel and count the rest.
+	for _, time := range modTimes {
+		if time == timeSentinel {
+			continue
+		}
+		timeOccurenceMap[time]++
+	}
+	// Find the common cardinality from previously collected
+	// occurrences of elements.
+	for time, count := range timeOccurenceMap {
+		if count > maxima {
+			maxima = count
+			modTime = time
 		}
 	}
-	return highestInteger
+	// Return the collected common uuid.
+	return modTime
 }
 
-// Extracts objects versions from xlMetaV1 slice and returns version slice.
-func listObjectVersions(partsMetadata []xlMetaV1, errs []error) (versions []int64) {
-	versions = make([]int64, len(partsMetadata))
+// Beginning of unix time is treated as sentinel value here.
+var timeSentinel = time.Unix(0, 0).UTC()
+
+// Boot modTimes up to disk count, setting the value to time sentinel.
+func bootModtimes(diskCount int) []time.Time {
+	modTimes := make([]time.Time, diskCount)
+	// Boots up all the modtimes.
+	for i := range modTimes {
+		modTimes[i] = timeSentinel
+	}
+	return modTimes
+}
+
+// Extracts list of times from xlMetaV1 slice and returns, skips
+// slice elements which have errors. As a special error
+// errFileNotFound is treated as a initial good condition.
+func listObjectModtimes(partsMetadata []xlMetaV1, errs []error) (modTimes []time.Time) {
+	modTimes = bootModtimes(len(partsMetadata))
+	// Set a new time value, specifically set when
+	// error == errFileNotFound (this is needed when this is a
+	// fresh PutObject).
+	timeNow := time.Now().UTC()
 	for index, metadata := range partsMetadata {
 		if errs[index] == nil {
-			versions[index] = metadata.Stat.Version
-		} else {
-			versions[index] = -1
+			// Once the file is found, save the uuid saved on disk.
+			modTimes[index] = metadata.Stat.ModTime
+		} else if errs[index] == errFileNotFound {
+			// Once the file is not found then the epoch is current time.
+			modTimes[index] = timeNow
 		}
 	}
-	return versions
+	return modTimes
 }
 
 // Reads all `xl.json` metadata as a xlMetaV1 slice.
 // Returns error slice indicating the failed metadata reads.
-func (xl xlObjects) readAllXLMetadata(bucket, object string) ([]xlMetaV1, []error) {
-	errs := make([]error, len(xl.storageDisks))
-	metadataArray := make([]xlMetaV1, len(xl.storageDisks))
-	xlMetaPath := path.Join(object, xlMetaJSONFile)
+func readAllXLMetadata(disks []StorageAPI, bucket, object string) ([]xlMetaV1, []error) {
+	errs := make([]error, len(disks))
+	metadataArray := make([]xlMetaV1, len(disks))
 	var wg = &sync.WaitGroup{}
-	for index, disk := range xl.storageDisks {
+	// Read `xl.json` parallelly across disks.
+	for index, disk := range disks {
 		if disk == nil {
 			errs[index] = errDiskNotFound
 			continue
 		}
 		wg.Add(1)
+		// Read `xl.json` in routine.
 		go func(index int, disk StorageAPI) {
 			defer wg.Done()
-			buffer, err := readAll(disk, bucket, xlMetaPath)
+			var err error
+			metadataArray[index], err = readXLMeta(disk, bucket, object)
 			if err != nil {
 				errs[index] = err
 				return
 			}
-			err = json.Unmarshal(buffer, &metadataArray[index])
-			if err != nil {
-				// Unable to parse xl.json, set error.
-				errs[index] = err
-				return
-			}
-			// Relinquish buffer.
-			buffer = nil
-			errs[index] = nil
 		}(index, disk)
 	}
 
@@ -67,67 +108,6 @@ func (xl xlObjects) readAllXLMetadata(bucket, object string) ([]xlMetaV1, []erro
 
 	// Return all the metadata.
 	return metadataArray, errs
-}
-
-// error based on total errors and read quorum.
-func (xl xlObjects) reduceError(errs []error) error {
-	fileNotFoundCount := 0
-	longNameCount := 0
-	diskNotFoundCount := 0
-	volumeNotFoundCount := 0
-	diskAccessDeniedCount := 0
-	for _, err := range errs {
-		if err == errFileNotFound {
-			fileNotFoundCount++
-		} else if err == errFileNameTooLong {
-			longNameCount++
-		} else if err == errDiskNotFound {
-			diskNotFoundCount++
-		} else if err == errVolumeAccessDenied {
-			diskAccessDeniedCount++
-		} else if err == errVolumeNotFound {
-			volumeNotFoundCount++
-		}
-	}
-	// If we have errors with 'file not found' greater than
-	// readQuorum, return as errFileNotFound.
-	// else if we have errors with 'volume not found'
-	// greater than readQuorum, return as errVolumeNotFound.
-	if fileNotFoundCount > len(xl.storageDisks)-xl.readQuorum {
-		return errFileNotFound
-	} else if longNameCount > len(xl.storageDisks)-xl.readQuorum {
-		return errFileNameTooLong
-	} else if volumeNotFoundCount > len(xl.storageDisks)-xl.readQuorum {
-		return errVolumeNotFound
-	}
-	// If we have errors with disk not found equal to the
-	// number of disks, return as errDiskNotFound.
-	if diskNotFoundCount == len(xl.storageDisks) {
-		return errDiskNotFound
-	} else if diskNotFoundCount > len(xl.storageDisks)-xl.readQuorum {
-		// If we have errors with 'disk not found'
-		// greater than readQuorum, return as errFileNotFound.
-		return errFileNotFound
-	}
-	// If we have errors with disk not found equal to the
-	// number of disks, return as errDiskNotFound.
-	if diskAccessDeniedCount == len(xl.storageDisks) {
-		return errVolumeAccessDenied
-	}
-	return nil
-}
-
-// Similar to 'len(slice)' but returns  the actualelements count
-// skipping the unallocated elements.
-func diskCount(disks []StorageAPI) int {
-	diskCount := 0
-	for _, disk := range disks {
-		if disk == nil {
-			continue
-		}
-		diskCount++
-	}
-	return diskCount
 }
 
 func (xl xlObjects) shouldHeal(onlineDisks []StorageAPI) (heal bool) {
@@ -153,32 +133,22 @@ func (xl xlObjects) shouldHeal(onlineDisks []StorageAPI) (heal bool) {
 // - slice returing readable disks.
 // - xlMetaV1
 // - bool value indicating if healing is needed.
-// - error if any.
-func (xl xlObjects) listOnlineDisks(partsMetadata []xlMetaV1, errs []error) (onlineDisks []StorageAPI, version int64, err error) {
+func (xl xlObjects) listOnlineDisks(partsMetadata []xlMetaV1, errs []error) (onlineDisks []StorageAPI, modTime time.Time) {
 	onlineDisks = make([]StorageAPI, len(xl.storageDisks))
-	if err = xl.reduceError(errs); err != nil {
-		if err == errFileNotFound {
-			// For file not found, treat as if disks are available
-			// return all the configured ones.
-			onlineDisks = xl.storageDisks
-			return onlineDisks, 1, nil
-		}
-		return nil, 0, err
-	}
-	highestVersion := int64(0)
-	// List all the file versions from partsMetadata list.
-	versions := listObjectVersions(partsMetadata, errs)
 
-	// Get highest object version.
-	highestVersion = highestInt(versions)
+	// List all the file commit ids from parts metadata.
+	modTimes := listObjectModtimes(partsMetadata, errs)
 
-	// Pick online disks with version set to highestVersion.
-	for index, version := range versions {
-		if version == highestVersion {
+	// Reduce list of UUIDs to a single common value.
+	modTime = commonTime(modTimes)
+
+	// Create a new online disks slice, which have common uuid.
+	for index, t := range modTimes {
+		if t == modTime {
 			onlineDisks[index] = xl.storageDisks[index]
 		} else {
 			onlineDisks[index] = nil
 		}
 	}
-	return onlineDisks, highestVersion, nil
+	return onlineDisks, modTime
 }

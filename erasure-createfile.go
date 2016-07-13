@@ -28,34 +28,53 @@ import (
 // erasureCreateFile - writes an entire stream by erasure coding to
 // all the disks, writes also calculate individual block's checksum
 // for future bit-rot protection.
-func erasureCreateFile(disks []StorageAPI, volume string, path string, partName string, data io.Reader, eInfos []erasureInfo) (newEInfos []erasureInfo, size int64, err error) {
-	// Allocated blockSized buffer for reading.
-	buf := make([]byte, blockSizeV1)
-	hashWriters := newHashWriters(len(disks))
-
+func erasureCreateFile(disks []StorageAPI, volume string, path string, partName string, data io.Reader, eInfos []erasureInfo, writeQuorum int) (newEInfos []erasureInfo, size int64, err error) {
 	// Just pick one eInfo.
 	eInfo := pickValidErasureInfo(eInfos)
 
+	// Allocated blockSized buffer for reading.
+	buf := make([]byte, eInfo.BlockSize)
+	hashWriters := newHashWriters(len(disks))
+
 	// Read until io.EOF, erasure codes data and writes to all disks.
 	for {
-		var n int
-		n, err = io.ReadFull(data, buf)
-		if err == io.EOF {
+		var blocks [][]byte
+		n, rErr := io.ReadFull(data, buf)
+		// FIXME: this is a bug in Golang, n == 0 and err ==
+		// io.ErrUnexpectedEOF for io.ReadFull function.
+		if n == 0 && rErr == io.ErrUnexpectedEOF {
+			return nil, 0, rErr
+		}
+		if rErr == io.EOF {
+			// We have reached EOF on the first byte read, io.Reader
+			// must be 0bytes, we don't need to erasure code
+			// data. Will create a 0byte file instead.
+			if size == 0 {
+				blocks = make([][]byte, len(disks))
+				rErr = appendFile(disks, volume, path, blocks, eInfo.Distribution, hashWriters, writeQuorum)
+				if rErr != nil {
+					return nil, 0, rErr
+				}
+			} // else we have reached EOF after few reads, no need to
+			// add an additional 0bytes at the end.
 			break
 		}
-		if err != nil && err != io.ErrUnexpectedEOF {
-			return nil, 0, err
+		if rErr != nil && rErr != io.ErrUnexpectedEOF {
+			return nil, 0, rErr
 		}
-		size += int64(n)
-		var blocks [][]byte
-		// Returns encoded blocks.
-		blocks, err = encodeData(buf[:n], eInfo.DataBlocks, eInfo.ParityBlocks)
-		if err != nil {
-			return nil, 0, err
-		}
-		err = appendFile(disks, volume, path, blocks, eInfo.Distribution, hashWriters)
-		if err != nil {
-			return nil, 0, err
+		if n > 0 {
+			// Returns encoded blocks.
+			var enErr error
+			blocks, enErr = encodeData(buf[0:n], eInfo.DataBlocks, eInfo.ParityBlocks)
+			if enErr != nil {
+				return nil, 0, enErr
+			}
+
+			// Write to all disks.
+			if err = appendFile(disks, volume, path, blocks, eInfo.Distribution, hashWriters, writeQuorum); err != nil {
+				return nil, 0, err
+			}
+			size += int64(n)
 		}
 	}
 
@@ -65,7 +84,7 @@ func erasureCreateFile(disks []StorageAPI, volume string, path string, partName 
 		blockIndex := eInfo.Distribution[index] - 1
 		checkSums[blockIndex] = checkSumInfo{
 			Name:      partName,
-			Algorithm: "sha512",
+			Algorithm: "blake2b",
 			Hash:      hex.EncodeToString(hashWriters[blockIndex].Sum(nil)),
 		}
 	}
@@ -109,7 +128,7 @@ func encodeData(dataBuffer []byte, dataBlocks, parityBlocks int) ([][]byte, erro
 }
 
 // appendFile - append data buffer at path.
-func appendFile(disks []StorageAPI, volume, path string, enBlocks [][]byte, distribution []int, hashWriters []hash.Hash) (err error) {
+func appendFile(disks []StorageAPI, volume, path string, enBlocks [][]byte, distribution []int, hashWriters []hash.Hash, writeQuorum int) (err error) {
 	var wg = &sync.WaitGroup{}
 	var wErrs = make([]error, len(disks))
 	// Write encoded data to quorum disks in parallel.
@@ -123,13 +142,9 @@ func appendFile(disks []StorageAPI, volume, path string, enBlocks [][]byte, dist
 			defer wg.Done()
 			// Pick the block from the distribution.
 			blockIndex := distribution[index] - 1
-			n, wErr := disk.AppendFile(volume, path, enBlocks[blockIndex])
+			wErr := disk.AppendFile(volume, path, enBlocks[blockIndex])
 			if wErr != nil {
 				wErrs[index] = wErr
-				return
-			}
-			if n != int64(len(enBlocks[blockIndex])) {
-				wErrs[index] = errUnexpected
 				return
 			}
 
@@ -144,6 +159,9 @@ func appendFile(disks []StorageAPI, volume, path string, enBlocks [][]byte, dist
 	// Wait for all the appends to finish.
 	wg.Wait()
 
-	// Return success.
+	// Do we have write quorum?.
+	if !isDiskQuorum(wErrs, writeQuorum) {
+		return toObjectErr(errXLWriteQuorum, volume, path)
+	}
 	return nil
 }
