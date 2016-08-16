@@ -20,6 +20,8 @@ import (
 	"bytes"
 	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"io/ioutil"
@@ -46,9 +48,9 @@ func init() {
 	initNSLock()
 }
 
-// The Argument to TestServer should satidy the interface.
-// Golang Testing.T and Testing.B, and gocheck.C satisfy the interface.
+// TestErrHandler - Golang Testing.T and Testing.B, and gocheck.C satisfy this interface.
 // This makes it easy to run the TestServer from any of the tests.
+// Using this interface, functionalities to be used in tests can be made generalized, and can be integrated in benchmarks/unit tests/go check suite tests.
 type TestErrHandler interface {
 	Error(args ...interface{})
 	Errorf(format string, args ...interface{})
@@ -120,10 +122,14 @@ func StartTestServer(t TestErrHandler, instanceType string) TestServer {
 		t.Fatalf("Failed obtaining Temp Backend: <ERROR> %s", err)
 	}
 
-	credentials, root, err := initTestConfig("us-east-1")
+	root, err := newTestConfig("us-east-1")
 	if err != nil {
 		t.Fatalf("%s", err)
 	}
+
+	// Get credential.
+	credentials := serverConfig.GetCredential()
+
 	testServer.Root = root
 	testServer.Disks = erasureDisks
 	testServer.AccessKey = credentials.AccessKeyID
@@ -135,25 +141,31 @@ func StartTestServer(t TestErrHandler, instanceType string) TestServer {
 }
 
 // Configure the server for the test run.
-func initTestConfig(bucketLocation string) (credential, string, error) {
-	// Initialize server config.
-	initConfig()
-	// Get credential.
-	credentials := serverConfig.GetCredential()
-	// Set a default region.
-	serverConfig.SetRegion(bucketLocation)
-	rootPath, err := getTestRoot()
+func newTestConfig(bucketLocation string) (rootPath string, err error) {
+	// Get test root.
+	rootPath, err = getTestRoot()
 	if err != nil {
-		return credential{}, "", err
+		return "", err
 	}
+
 	// Do this only once here.
 	setGlobalConfigPath(rootPath)
 
-	err = serverConfig.Save()
-	if err != nil {
-		return credential{}, "", err
+	// Initialize server config.
+	if err = initConfig(); err != nil {
+		return "", err
 	}
-	return credentials, rootPath, nil
+
+	// Set a default region.
+	serverConfig.SetRegion(bucketLocation)
+
+	// Save config.
+	if err = serverConfig.Save(); err != nil {
+		return "", err
+	}
+
+	// Return root path.
+	return rootPath, nil
 }
 
 // Deleting the temporary backend and stopping the server.
@@ -302,7 +314,6 @@ func newTestRequest(method, urlStr string, contentLength int64, body io.ReadSeek
 		req.Header.Set("Content-Md5", md5Base64)
 	}
 	req.Header.Set("x-amz-content-sha256", hashedPayload)
-
 	// Seek back to beginning.
 	if body != nil {
 		body.Seek(0, 0)
@@ -331,6 +342,74 @@ func newTestSignedRequest(method, urlStr string, contentLength int64, body io.Re
 	}
 
 	return req, nil
+}
+
+// Return new WebRPC request object.
+func newWebRPCRequest(methodRPC, authorization string, body io.ReadSeeker) (*http.Request, error) {
+	req, err := http.NewRequest("POST", "/minio/webrpc", nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if authorization != "" {
+		req.Header.Set("Authorization", "Bearer "+authorization)
+	}
+	// Seek back to beginning.
+	if body != nil {
+		body.Seek(0, 0)
+		// Add body
+		req.Body = ioutil.NopCloser(body)
+	} else {
+		// this is added to avoid panic during ioutil.ReadAll(req.Body).
+		// th stack trace can be found here  https://github.com/minio/minio/pull/2074 .
+		// This is very similar to https://github.com/golang/go/issues/7527.
+		req.Body = ioutil.NopCloser(bytes.NewReader([]byte("")))
+	}
+	return req, nil
+}
+
+// Marshal request and return a new HTTP request object to call the webrpc
+func newTestWebRPCRequest(rpcMethod string, authorization string, data interface{}) (*http.Request, error) {
+	type genericJSON struct {
+		JSONRPC string      `json:"jsonrpc"`
+		ID      string      `json:"id"`
+		Method  string      `json:"method"`
+		Params  interface{} `json:"params"`
+	}
+	encapsulatedData := genericJSON{JSONRPC: "2.0", ID: "1", Method: rpcMethod, Params: data}
+	jsonData, err := json.Marshal(encapsulatedData)
+	req, err := newWebRPCRequest(rpcMethod, authorization, bytes.NewReader(jsonData))
+	if err != nil {
+		return nil, err
+	}
+	return req, nil
+}
+
+type ErrWebRPC struct {
+	Code    int         `json:"code"`
+	Message string      `json:"message"`
+	Data    interface{} `json:"data"`
+}
+
+// Unmarshal response and return the webrpc response
+func getTestWebRPCResponse(resp *httptest.ResponseRecorder, data interface{}) error {
+	type rpcReply struct {
+		ID      string      `json:"id"`
+		JSONRPC string      `json:"jsonrpc"`
+		Result  interface{} `json:"result"`
+		Error   *ErrWebRPC  `json:"error"`
+	}
+	reply := &rpcReply{Result: &data}
+	err := json.NewDecoder(resp.Body).Decode(reply)
+	if err != nil {
+		return err
+	}
+	// For the moment, web handlers errors code are not meaningful
+	// Return only the error message
+	if reply.Error != nil {
+		return errors.New(reply.Error.Message)
+	}
+	return nil
 }
 
 // creates the temp backend setup.
@@ -388,6 +467,36 @@ func getRandomObjectName() string {
 func getRandomBucketName() string {
 	return randString(60)
 
+}
+
+// TruncateWriter - Writes `n` bytes, then returns with number of bytes written.
+// differs from iotest.TruncateWriter, the difference is commented in the Write method.
+func TruncateWriter(w io.Writer, n int64) io.Writer {
+	return &truncateWriter{w, n}
+}
+
+type truncateWriter struct {
+	w io.Writer
+	n int64
+}
+
+func (t *truncateWriter) Write(p []byte) (n int, err error) {
+	if t.n <= 0 {
+		return len(p), nil
+	}
+	// real write
+	n = len(p)
+	if int64(n) > t.n {
+		n = int(t.n)
+	}
+	n, err = t.w.Write(p[0:n])
+	t.n -= int64(n)
+	// Removed from iotest.TruncateWriter.
+	// Need the Write method to return truncated number of bytes written, not the size of the buffer requested to be written.
+	// if err == nil {
+	// 	n = len(p)
+	// }
+	return
 }
 
 // NewEOFWriter returns a Writer that writes to w,
@@ -519,6 +628,20 @@ func getHeadObjectURL(endPoint, bucketName, objectName string) string {
 	return makeTestTargetURL(endPoint, bucketName, objectName, url.Values{})
 }
 
+// return URL for inserting bucket notification.
+func getPutNotificationURL(endPoint, bucketName string) string {
+	queryValue := url.Values{}
+	queryValue.Set("notification", "")
+	return makeTestTargetURL(endPoint, bucketName, "", queryValue)
+}
+
+// return URL for fetching bucket notification.
+func getGetNotificationURL(endPoint, bucketName string) string {
+	queryValue := url.Values{}
+	queryValue.Set("notification", "")
+	return makeTestTargetURL(endPoint, bucketName, "", queryValue)
+}
+
 // return URL for inserting bucket policy.
 func getPutPolicyURL(endPoint, bucketName string) string {
 	queryValue := url.Values{}
@@ -561,9 +684,19 @@ func getDeleteBucketURL(endPoint, bucketName string) string {
 
 }
 
-// return URL for listing the bucket.
-func getListObjectsURL(endPoint, bucketName string, maxKeys string) string {
+// return URL for listing objects in the bucket with V1 legacy API.
+func getListObjectsV1URL(endPoint, bucketName string, maxKeys string) string {
 	queryValue := url.Values{}
+	if maxKeys != "" {
+		queryValue.Set("max-keys", maxKeys)
+	}
+	return makeTestTargetURL(endPoint, bucketName, "", queryValue)
+}
+
+// return URL for listing objects in the bucket with V2 API.
+func getListObjectsV2URL(endPoint, bucketName string, maxKeys string) string {
+	queryValue := url.Values{}
+	queryValue.Set("list-type", "2") // Enables list objects V2 URL.
 	if maxKeys != "" {
 		queryValue.Set("max-keys", maxKeys)
 	}
@@ -766,5 +899,17 @@ func initTestAPIEndPoints(objLayer ObjectLayer, apiFunctions []string) http.Hand
 			break
 		}
 	}
+	return muxRouter
+}
+
+func initTestWebRPCEndPoint(objLayer ObjectLayer) http.Handler {
+	// Initialize Web.
+	webHandlers := &webAPIHandlers{
+		ObjectAPI: objLayer,
+	}
+
+	// Initialize router.
+	muxRouter := router.NewRouter()
+	registerWebRouter(muxRouter, webHandlers)
 	return muxRouter
 }

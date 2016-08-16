@@ -17,11 +17,9 @@
 package main
 
 import (
-	"os"
 	"path/filepath"
 	"strings"
 	"sync"
-	"syscall"
 )
 
 const (
@@ -30,18 +28,10 @@ const (
 
 	// Staging buffer read size for all internal operations version 1.
 	readSizeV1 = 128 * 1024 // 128KiB.
-)
 
-// Register callback functions that needs to be called when process shutsdown.
-// For now, SIGINT triggers the callbacks, in future controller can trigger
-// shutdown callbacks.
-func registerShutdown(callback func()) {
-	go func() {
-		trapCh := signalTrap(os.Interrupt, syscall.SIGTERM)
-		<-trapCh
-		callback()
-	}()
-}
+	// Buckets meta prefix.
+	bucketMetaPrefix = "buckets"
+)
 
 // isErrIgnored should we ignore this error?, takes a list of errors which can be ignored.
 func isErrIgnored(err error, ignoredErrs []error) bool {

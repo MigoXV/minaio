@@ -143,47 +143,23 @@ func checkDiskFree(diskPath string, minFreeDisk int64) (err error) {
 	// Remove 5% from total space for cumulative disk
 	// space used for journalling, inodes etc.
 	availableDiskSpace := (float64(di.Free) / (float64(di.Total) - (0.05 * float64(di.Total)))) * 100
-	availableFiles := (float64(di.Ffree) / (float64(di.Files) - (0.05 * float64(di.Files)))) * 100
-	if int64(availableDiskSpace) <= minFreeDisk || int64(availableFiles) <= minFreeDisk {
+	if int64(availableDiskSpace) <= minFreeDisk {
 		return errDiskFull
+	}
+
+	// Some filesystems do not implement a way to provide total inodes available, instead inodes
+	// are allocated based on available disk space. For example CephFS, StoreNext CVFS, AzureFile driver.
+	// Allow for the available disk to be separately validate and we will validate inodes only if
+	// total inodes are provided by the underlying filesystem.
+	if di.Files != 0 {
+		availableFiles := (float64(di.Ffree) / (float64(di.Files) - (0.05 * float64(di.Files)))) * 100
+		if int64(availableFiles) <= minFreeDisk {
+			return errDiskFull
+		}
 	}
 
 	// Success.
 	return nil
-}
-
-// List all the volumes from diskPath.
-func listVols(dirPath string) ([]VolInfo, error) {
-	if err := checkPathLength(dirPath); err != nil {
-		return nil, err
-	}
-	entries, err := readDir(dirPath)
-	if err != nil {
-		return nil, errDiskNotFound
-	}
-	var volsInfo []VolInfo
-	for _, entry := range entries {
-		if !strings.HasSuffix(entry, slashSeparator) || !isValidVolname(slashpath.Clean(entry)) {
-			// Skip if entry is neither a directory not a valid volume name.
-			continue
-		}
-		var fi os.FileInfo
-		fi, err = os.Stat(preparePath(pathJoin(dirPath, entry)))
-		if err != nil {
-			// If the file does not exist, skip the entry.
-			if os.IsNotExist(err) {
-				continue
-			}
-			return nil, err
-		}
-		volsInfo = append(volsInfo, VolInfo{
-			Name: fi.Name(),
-			// As os.Stat() doesn't carry other than ModTime(), use
-			// ModTime() as CreatedTime.
-			Created: fi.ModTime(),
-		})
-	}
-	return volsInfo, nil
 }
 
 // getVolDir - will convert incoming volume names to
@@ -193,9 +169,6 @@ func listVols(dirPath string) ([]VolInfo, error) {
 func (s *posix) getVolDir(volume string) (string, error) {
 	if !isValidVolname(volume) {
 		return "", errInvalidArgument
-	}
-	if err := checkPathLength(volume); err != nil {
-		return "", err
 	}
 	volumeDir := pathJoin(s.diskPath, volume)
 	return volumeDir, nil
@@ -258,6 +231,40 @@ func (s *posix) ListVols() (volsInfo []VolInfo, err error) {
 			Created: vol.Created,
 		}
 		volsInfo[i] = volInfo
+	}
+	return volsInfo, nil
+}
+
+// List all the volumes from diskPath.
+func listVols(dirPath string) ([]VolInfo, error) {
+	if err := checkPathLength(dirPath); err != nil {
+		return nil, err
+	}
+	entries, err := readDir(dirPath)
+	if err != nil {
+		return nil, errDiskNotFound
+	}
+	var volsInfo []VolInfo
+	for _, entry := range entries {
+		if !strings.HasSuffix(entry, slashSeparator) || !isValidVolname(slashpath.Clean(entry)) {
+			// Skip if entry is neither a directory not a valid volume name.
+			continue
+		}
+		var fi os.FileInfo
+		fi, err = os.Stat(preparePath(pathJoin(dirPath, entry)))
+		if err != nil {
+			// If the file does not exist, skip the entry.
+			if os.IsNotExist(err) {
+				continue
+			}
+			return nil, err
+		}
+		volsInfo = append(volsInfo, VolInfo{
+			Name: fi.Name(),
+			// As os.Stat() doesn't carry other than ModTime(), use
+			// ModTime() as CreatedTime.
+			Created: fi.ModTime(),
+		})
 	}
 	return volsInfo, nil
 }
@@ -488,26 +495,29 @@ func (s *posix) ReadFile(volume string, path string, offset int64, buf []byte) (
 		} else if os.IsPermission(err) {
 			return 0, errFileAccessDenied
 		} else if strings.Contains(err.Error(), "not a directory") {
-			return 0, errFileNotFound
+			return 0, errFileAccessDenied
 		}
 		return 0, err
 	}
+
+	// Close the file descriptor.
+	defer file.Close()
+
 	st, err := file.Stat()
 	if err != nil {
 		return 0, err
 	}
+
 	// Verify if its not a regular file, since subsequent Seek is undefined.
 	if !st.Mode().IsRegular() {
-		return 0, errFileNotFound
+		return 0, errIsNotRegular
 	}
+
 	// Seek to requested offset.
 	_, err = file.Seek(offset, os.SEEK_SET)
 	if err != nil {
 		return 0, err
 	}
-
-	// Close the reader.
-	defer file.Close()
 
 	// Read full until buffer.
 	m, err := io.ReadFull(file, buf)
@@ -553,7 +563,7 @@ func (s *posix) AppendFile(volume, path string, buf []byte) (err error) {
 	// Verify if the file already exists and is not of regular type.
 	var st os.FileInfo
 	if st, err = os.Stat(preparePath(filePath)); err == nil {
-		if st.IsDir() {
+		if !st.Mode().IsRegular() {
 			return errIsNotRegular
 		}
 	}
@@ -564,6 +574,7 @@ func (s *posix) AppendFile(volume, path string, buf []byte) (err error) {
 		if strings.Contains(err.Error(), "not a directory") {
 			return errFileAccessDenied
 		} else if runtime.GOOS == "windows" && strings.Contains(err.Error(), "system cannot find the path specified") {
+			// Add specific case for windows.
 			return errFileAccessDenied
 		}
 		return err

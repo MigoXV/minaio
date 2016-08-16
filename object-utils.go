@@ -39,19 +39,26 @@ const (
 
 // validBucket regexp.
 var validBucket = regexp.MustCompile(`^[a-z0-9][a-z0-9\.\-]{1,61}[a-z0-9]$`)
+var isIPAddress = regexp.MustCompile(`^(\d+\.){3}\d+$`)
 
 // IsValidBucketName verifies a bucket name in accordance with Amazon's
 // requirements. It must be 3-63 characters long, can contain dashes
 // and periods, but must begin and end with a lowercase letter or a number.
 // See: http://docs.aws.amazon.com/AmazonS3/latest/dev/BucketRestrictions.html
 func IsValidBucketName(bucket string) bool {
+	// Special case when bucket is equal to 'metaBucket'.
+	if bucket == minioMetaBucket {
+		return true
+	}
 	if len(bucket) < 3 || len(bucket) > 63 {
 		return false
 	}
 	if bucket[0] == '.' || bucket[len(bucket)-1] == '.' {
 		return false
 	}
-	return validBucket.MatchString(bucket)
+	return (validBucket.MatchString(bucket) &&
+		!isIPAddress.MatchString(bucket) &&
+		!strings.Contains(bucket, ".."))
 }
 
 // IsValidObjectName verifies an object name in accordance with Amazon's

@@ -17,7 +17,6 @@
 package main
 
 import (
-	"sync"
 	"time"
 )
 
@@ -78,38 +77,6 @@ func listObjectModtimes(partsMetadata []xlMetaV1, errs []error) (modTimes []time
 	return modTimes
 }
 
-// Reads all `xl.json` metadata as a xlMetaV1 slice.
-// Returns error slice indicating the failed metadata reads.
-func readAllXLMetadata(disks []StorageAPI, bucket, object string) ([]xlMetaV1, []error) {
-	errs := make([]error, len(disks))
-	metadataArray := make([]xlMetaV1, len(disks))
-	var wg = &sync.WaitGroup{}
-	// Read `xl.json` parallelly across disks.
-	for index, disk := range disks {
-		if disk == nil {
-			errs[index] = errDiskNotFound
-			continue
-		}
-		wg.Add(1)
-		// Read `xl.json` in routine.
-		go func(index int, disk StorageAPI) {
-			defer wg.Done()
-			var err error
-			metadataArray[index], err = readXLMeta(disk, bucket, object)
-			if err != nil {
-				errs[index] = err
-				return
-			}
-		}(index, disk)
-	}
-
-	// Wait for all the routines to finish.
-	wg.Wait()
-
-	// Return all the metadata.
-	return metadataArray, errs
-}
-
 func (xl xlObjects) shouldHeal(onlineDisks []StorageAPI) (heal bool) {
 	onlineDiskCount := diskCount(onlineDisks)
 	// If online disks count is lesser than configured disks, most
@@ -131,10 +98,9 @@ func (xl xlObjects) shouldHeal(onlineDisks []StorageAPI) (heal bool) {
 
 // Returns slice of online disks needed.
 // - slice returing readable disks.
-// - xlMetaV1
-// - bool value indicating if healing is needed.
-func (xl xlObjects) listOnlineDisks(partsMetadata []xlMetaV1, errs []error) (onlineDisks []StorageAPI, modTime time.Time) {
-	onlineDisks = make([]StorageAPI, len(xl.storageDisks))
+// - modTime of the Object
+func listOnlineDisks(disks []StorageAPI, partsMetadata []xlMetaV1, errs []error) (onlineDisks []StorageAPI, modTime time.Time) {
+	onlineDisks = make([]StorageAPI, len(disks))
 
 	// List all the file commit ids from parts metadata.
 	modTimes := listObjectModtimes(partsMetadata, errs)
@@ -145,7 +111,7 @@ func (xl xlObjects) listOnlineDisks(partsMetadata []xlMetaV1, errs []error) (onl
 	// Create a new online disks slice, which have common uuid.
 	for index, t := range modTimes {
 		if t == modTime {
-			onlineDisks[index] = xl.storageDisks[index]
+			onlineDisks[index] = disks[index]
 		} else {
 			onlineDisks[index] = nil
 		}

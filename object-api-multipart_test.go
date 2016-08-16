@@ -40,7 +40,7 @@ func testObjectNewMultipartUpload(obj ObjectLayer, instanceType string, t TestEr
 	// opearation expected to fail since the bucket on which NewMultipartUpload is being initiated doesn't exist.
 	uploadID, err := obj.NewMultipartUpload(bucket, object, nil)
 	if err == nil {
-		t.Fatalf("%s: Expected to fail since the NewMultipartUpload is intialized on a non-existant bucket.", instanceType)
+		t.Fatalf("%s: Expected to fail since the NewMultipartUpload is intialized on a non-existent bucket.", instanceType)
 	}
 	if errMsg != err.Error() {
 		t.Errorf("%s, Expected to fail with Error \"%s\", but instead found \"%s\".", instanceType, errMsg, err.Error())
@@ -129,7 +129,7 @@ func testPutObjectPartDiskNotFound(obj ObjectLayer, instanceType string, disks [
 	}
 
 	// Remove some random disk.
-	for _, disk := range disks[:7] {
+	for _, disk := range disks[:6] {
 		removeAll(disk)
 	}
 
@@ -165,7 +165,10 @@ func testPutObjectPartDiskNotFound(obj ObjectLayer, instanceType string, disks [
 	}
 
 	// This causes quorum failure verify.
-	removeAll(disks[len(disks)-1])
+	disks = disks[len(disks)-3:]
+	for _, disk := range disks {
+		removeAll(disk)
+	}
 
 	// Object part upload should fail with quorum not available.
 	testCase := createPartCases[len(createPartCases)-1]
@@ -265,7 +268,7 @@ func testObjectAPIPutObjectPart(obj ObjectLayer, instanceType string, t TestErrH
 		// Test case - 13.
 		// Input with size more than the size of actual data inside the reader.
 		{bucket, object, uploadID, 1, "abcd", "a35", int64(len("abcd") + 1), false, "",
-			fmt.Errorf("%s", "Bad digest: Expected a35 is not valid with what we calculated e2fc714c4727ee9395f324cd2e7f331f")},
+			IncompleteBody{}},
 		// Test case - 14.
 		// Input with size less than the size of actual data inside the reader.
 		{bucket, object, uploadID, 1, "abcd", "a35", int64(len("abcd") - 1), false, "",
@@ -1873,56 +1876,46 @@ func testObjectCompleteMultipartUpload(obj ObjectLayer, instanceType string, t T
 }
 
 // Benchmarks for ObjectLayer.PutObjectPart().
-// The intent is to benchamrk PutObjectPart for various sizes ranging from few bytes to 100MB.
+// The intent is to benchmark PutObjectPart for various sizes ranging from few bytes to 100MB.
 // Also each of these Benchmarks are run both XL and FS backends.
 
 // BenchmarkPutObjectPart5MbFS - Benchmark FS.PutObjectPart() for object size of 5MB.
 func BenchmarkPutObjectPart5MbFS(b *testing.B) {
-	benchmarkPutObjectPart(b, "FS", returnPutObjectPartBenchmark(5*1024*1024))
+	benchmarkPutObjectPart(b, "FS", 5*1024*1024)
 }
 
 // BenchmarkPutObjectPart5MbXL - Benchmark XL.PutObjectPart() for object size of 5MB.
 func BenchmarkPutObjectPart5MbXL(b *testing.B) {
-	benchmarkPutObjectPart(b, "XL", returnPutObjectPartBenchmark(5*1024*1024))
+	benchmarkPutObjectPart(b, "XL", 5*1024*1024)
 }
 
 // BenchmarkPutObjectPart10MbFS - Benchmark FS.PutObjectPart() for object size of 10MB.
 func BenchmarkPutObjectPart10MbFS(b *testing.B) {
-	benchmarkPutObjectPart(b, "FS", returnPutObjectPartBenchmark(10*1024*1024))
+	benchmarkPutObjectPart(b, "FS", 10*1024*1024)
 }
 
 // BenchmarkPutObjectPart10MbXL - Benchmark XL.PutObjectPart() for object size of 10MB.
 func BenchmarkPutObjectPart10MbXL(b *testing.B) {
-	benchmarkPutObjectPart(b, "XL", returnPutObjectPartBenchmark(10*1024*1024))
+	benchmarkPutObjectPart(b, "XL", 10*1024*1024)
 }
 
 // BenchmarkPutObjectPart25MbFS - Benchmark FS.PutObjectPart() for object size of 25MB.
 func BenchmarkPutObjectPart25MbFS(b *testing.B) {
-	benchmarkPutObjectPart(b, "FS", returnPutObjectPartBenchmark(25*1024*1024))
+	benchmarkPutObjectPart(b, "FS", 25*1024*1024)
 
 }
 
 // BenchmarkPutObjectPart25MbXL - Benchmark XL.PutObjectPart() for object size of 25MB.
 func BenchmarkPutObjectPart25MbXL(b *testing.B) {
-	benchmarkPutObjectPart(b, "XL", returnPutObjectPartBenchmark(25*1024*1024))
+	benchmarkPutObjectPart(b, "XL", 25*1024*1024)
 }
 
 // BenchmarkPutObjectPart50MbFS - Benchmark FS.PutObjectPart() for object size of 50MB.
 func BenchmarkPutObjectPart50MbFS(b *testing.B) {
-	benchmarkPutObjectPart(b, "FS", returnPutObjectPartBenchmark(50*1024*1024))
+	benchmarkPutObjectPart(b, "FS", 50*1024*1024)
 }
 
 // BenchmarkPutObjectPart50MbXL - Benchmark XL.PutObjectPart() for object size of 50MB.
 func BenchmarkPutObjectPart50MbXL(b *testing.B) {
-	benchmarkPutObjectPart(b, "XL", returnPutObjectPartBenchmark(50*1024*1024))
-}
-
-// BenchmarkPutObjectPart100MbFS - Benchmark FS.PutObjectPart() for object size of 100MB.
-func BenchmarkPutObjectPart100MbFS(b *testing.B) {
-	benchmarkPutObjectPart(b, "FS", returnPutObjectPartBenchmark(100*1024*1024))
-}
-
-// BenchmarkPutObjectPart100MbXL - Benchmark XL.PutObjectPart() for object size of 100MB.
-func BenchmarkPutObjectPart100MbXL(b *testing.B) {
-	benchmarkPutObjectPart(b, "XL", returnPutObjectPartBenchmark(100*1024*1024))
+	benchmarkPutObjectPart(b, "XL", 50*1024*1024)
 }

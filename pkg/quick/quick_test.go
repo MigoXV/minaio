@@ -19,6 +19,7 @@
 package quick_test
 
 import (
+	"encoding/json"
 	"os"
 	"testing"
 
@@ -51,13 +52,22 @@ func (s *MySuite) TestCheckData(c *C) {
 	err := quick.CheckData(nil)
 	c.Assert(err, Not(IsNil))
 
-	type myStructBad struct {
+	type myStructBadNoVersion struct {
 		User     string
 		Password string
 		Folders  []string
 	}
-	saveMeBad := myStructBad{"guest", "nopassword", []string{"Work", "Documents", "Music"}}
-	err = quick.CheckData(&saveMeBad)
+	saveMeBadNoVersion := myStructBadNoVersion{"guest", "nopassword", []string{"Work", "Documents", "Music"}}
+	err = quick.CheckData(&saveMeBadNoVersion)
+	c.Assert(err, Not(IsNil))
+
+	type myStructBadVersionInt struct {
+		Version  int
+		User     string
+		Password string
+	}
+	saveMeBadVersionInt := myStructBadVersionInt{1, "guest", "nopassword"}
+	err = quick.CheckData(&saveMeBadVersionInt)
 	c.Assert(err, Not(IsNil))
 
 	type myStructGood struct {
@@ -70,6 +80,46 @@ func (s *MySuite) TestCheckData(c *C) {
 	saveMeGood := myStructGood{"1", "guest", "nopassword", []string{"Work", "Documents", "Music"}}
 	err = quick.CheckData(&saveMeGood)
 	c.Assert(err, IsNil)
+}
+
+func (s *MySuite) TestLoadFile(c *C) {
+	type myStruct struct {
+		Version  string
+		User     string
+		Password string
+		Folders  []string
+	}
+	saveMe := myStruct{}
+	_, err := quick.Load("test.json", &saveMe)
+	c.Assert(err, Not(IsNil))
+
+	file, err := os.Create("test.json")
+	c.Assert(err, IsNil)
+	c.Assert(file.Close(), IsNil)
+	_, err = quick.Load("test.json", &saveMe)
+	c.Assert(err, Not(IsNil))
+	config, err := quick.New(&saveMe)
+	c.Assert(err, IsNil)
+	err = config.Load("test-non-exist.json")
+	c.Assert(err, Not(IsNil))
+	err = config.Load("test.json")
+	c.Assert(err, Not(IsNil))
+
+	saveMe = myStruct{"1", "guest", "nopassword", []string{"Work", "Documents", "Music"}}
+	config, err = quick.New(&saveMe)
+	c.Assert(err, IsNil)
+	c.Assert(config, Not(IsNil))
+	err = config.Save("test.json")
+	c.Assert(err, IsNil)
+	saveMe1 := myStruct{}
+	_, err = quick.Load("test.json", &saveMe1)
+	c.Assert(err, IsNil)
+	c.Assert(saveMe1, DeepEquals, saveMe)
+
+	saveMe2 := myStruct{}
+	err = json.Unmarshal([]byte(config.String()), &saveMe2)
+	c.Assert(err, IsNil)
+	c.Assert(saveMe2, DeepEquals, saveMe1)
 }
 
 func (s *MySuite) TestVersion(c *C) {
@@ -94,6 +144,15 @@ func (s *MySuite) TestVersion(c *C) {
 	valid, err = quick.CheckVersion("test.json", "2")
 	c.Assert(err, IsNil)
 	c.Assert(valid, Equals, false)
+
+	_, err = quick.CheckVersion("test1.json", "1")
+	c.Assert(err, Not(IsNil))
+
+	file, err := os.Create("test.json")
+	c.Assert(err, IsNil)
+	c.Assert(file.Close(), IsNil)
+	_, err = quick.CheckVersion("test.json", "1")
+	c.Assert(err, Not(IsNil))
 }
 
 func (s *MySuite) TestSaveLoad(c *C) {

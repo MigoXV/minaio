@@ -26,6 +26,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/minio/minio/pkg/bpool"
 	"github.com/minio/minio/pkg/mimedb"
 	"github.com/minio/minio/pkg/objcache"
 )
@@ -67,25 +68,25 @@ func (xl xlObjects) GetObject(bucket, object string, startOffset int64, length i
 		return toObjectErr(errXLReadQuorum, bucket, object)
 	}
 
-	// If all the disks returned error, we return error.
-	if errCount, err := reduceErrs(errs); err != nil {
-		if errCount < xl.readQuorum {
-			return toObjectErr(errXLReadQuorum, bucket, object)
-		}
-		return toObjectErr(err, bucket, object)
+	if reducedErr := reduceErrs(errs, []error{
+		errDiskNotFound,
+		errFaultyDisk,
+		errDiskAccessDenied,
+	}); reducedErr != nil {
+		return toObjectErr(reducedErr, bucket, object)
 	}
 
 	// List all online disks.
-	onlineDisks, modTime := xl.listOnlineDisks(metaArr, errs)
+	onlineDisks, modTime := listOnlineDisks(xl.storageDisks, metaArr, errs)
 
 	// Pick latest valid metadata.
-	var xlMeta xlMetaV1
-	for _, meta := range metaArr {
-		if meta.IsValid() && meta.Stat.ModTime == modTime {
-			xlMeta = meta
-			break
-		}
-	}
+	xlMeta := pickValidXLMeta(metaArr, modTime)
+
+	// Reorder online disks based on erasure distribution order.
+	onlineDisks = getOrderedDisks(xlMeta.Erasure.Distribution, onlineDisks)
+
+	// Reorder parts metadata based on erasure distribution order.
+	metaArr = getOrderedPartsMetadata(xlMeta.Erasure.Distribution, metaArr)
 
 	// Reply back invalid range if the input offset and length fall out of range.
 	if startOffset > xlMeta.Stat.Size || length > xlMeta.Stat.Size {
@@ -109,19 +110,14 @@ func (xl xlObjects) GetObject(bucket, object string, startOffset int64, length i
 		return toObjectErr(err, bucket, object)
 	}
 
-	// Collect all the previous erasure infos across the disk.
-	var eInfos []erasureInfo
-	for index := range onlineDisks {
-		eInfos = append(eInfos, metaArr[index].Erasure)
-	}
-
 	// Save the writer.
 	mw := writer
 
 	// Object cache enabled block.
 	if xlMeta.Stat.Size > 0 && xl.objCacheEnabled {
 		// Validate if we have previous cache.
-		cachedBuffer, err := xl.objCache.Open(path.Join(bucket, object))
+		var cachedBuffer io.ReadSeeker
+		cachedBuffer, err = xl.objCache.Open(path.Join(bucket, object))
 		if err == nil { // Cache hit.
 			// Advance the buffer to offset as if it was read.
 			if _, err = cachedBuffer.Seek(startOffset, 0); err != nil { // Seek to the offset.
@@ -158,6 +154,10 @@ func (xl xlObjects) GetObject(bucket, object string, startOffset int64, length i
 	}
 
 	totalBytesRead := int64(0)
+
+	chunkSize := getChunkSize(xlMeta.Erasure.BlockSize, xlMeta.Erasure.DataBlocks)
+	pool := bpool.NewBytePool(chunkSize, len(onlineDisks))
+
 	// Read from all parts.
 	for ; partIndex <= lastPartIndex; partIndex++ {
 		if length == totalBytesRead {
@@ -173,12 +173,35 @@ func (xl xlObjects) GetObject(bucket, object string, startOffset int64, length i
 			readSize = length - totalBytesRead
 		}
 
-		// Start reading the part name.
-		n, err := erasureReadFile(mw, onlineDisks, bucket, pathJoin(object, partName), partName, eInfos, partOffset, readSize, partSize)
+		// Get the checksums of the current part.
+		checkSums := make([]string, len(onlineDisks))
+		var ckSumAlgo string
+		for index, disk := range onlineDisks {
+			// Disk is not found skip the checksum.
+			if disk == nil {
+				checkSums[index] = ""
+				continue
+			}
+			ckSumInfo, err := metaArr[index].Erasure.GetCheckSumInfo(partName)
+			if err != nil { // FIXME - relook at returning error here.
+				return toObjectErr(err, bucket, object)
+			}
+			checkSums[index] = ckSumInfo.Hash
+			// Set checksum algo only once, while it is possible to have
+			// different algos per block because of our `xl.json`.
+			// It is not a requirement, set this only once for all the disks.
+			if ckSumAlgo != "" {
+				ckSumAlgo = ckSumInfo.Algorithm
+			}
+		}
+
+		// Start erasure decoding and writing to the client.
+		n, err := erasureReadFile(mw, onlineDisks, bucket, pathJoin(object, partName), partOffset, readSize, partSize, xlMeta.Erasure.BlockSize, xlMeta.Erasure.DataBlocks, xlMeta.Erasure.ParityBlocks, checkSums, ckSumAlgo, pool)
 		if err != nil {
 			return toObjectErr(err, bucket, object)
 		}
 
+		// Track total bytes read from disk and written to the client.
 		totalBytesRead += n
 
 		// partOffset will be valid only for the first part, hence reset it to 0 for
@@ -231,7 +254,7 @@ func (xl xlObjects) getObjectInfo(bucket, object string) (objInfo ObjectInfo, er
 	return objInfo, nil
 }
 
-func undoRename(disks []StorageAPI, srcBucket, srcEntry, dstBucket, dstEntry string, isPart bool, errs []error, writeQuorum, readQuorum int) {
+func undoRename(disks []StorageAPI, srcBucket, srcEntry, dstBucket, dstEntry string, isPart bool, errs []error) {
 	var wg = &sync.WaitGroup{}
 	// Undo rename object on disks where RenameFile succeeded.
 
@@ -258,21 +281,9 @@ func undoRename(disks []StorageAPI, srcBucket, srcEntry, dstBucket, dstEntry str
 	wg.Wait()
 }
 
-// undoRenameObject - renames back the partially successful rename operations.
-func undoRenameObject(disks []StorageAPI, srcBucket, srcObject, dstBucket, dstObject string, errs []error, writeQuorum, readQuorum int) {
-	isPart := false
-	undoRename(disks, srcBucket, srcObject, dstBucket, dstObject, isPart, errs, writeQuorum, readQuorum)
-}
-
-// undoRenamePart - renames back the partially successful rename operation.
-func undoRenamePart(disks []StorageAPI, srcBucket, srcPart, dstBucket, dstPart string, errs []error, writeQuorum, readQuorum int) {
-	isPart := true
-	undoRename(disks, srcBucket, srcPart, dstBucket, dstPart, isPart, errs, writeQuorum, readQuorum)
-}
-
 // rename - common function that renamePart and renameObject use to rename
 // the respective underlying storage layer representations.
-func rename(disks []StorageAPI, srcBucket, srcEntry, dstBucket, dstEntry string, isPart bool, writeQuorum, readQuorum int) error {
+func rename(disks []StorageAPI, srcBucket, srcEntry, dstBucket, dstEntry string, isPart bool, quorum int) error {
 	// Initialize sync waitgroup.
 	var wg = &sync.WaitGroup{}
 
@@ -305,52 +316,35 @@ func rename(disks []StorageAPI, srcBucket, srcEntry, dstBucket, dstEntry string,
 
 	// We can safely allow RenameFile errors up to len(xl.storageDisks) - xl.writeQuorum
 	// otherwise return failure. Cleanup successful renames.
-	if !isDiskQuorum(errs, writeQuorum) {
-		// Check we have successful read quorum.
-		if isDiskQuorum(errs, readQuorum) {
-			return nil // Return success.
-		} // else - failed to acquire read quorum.
+	if !isDiskQuorum(errs, quorum) {
 		// Undo all the partial rename operations.
-		undoRename(disks, srcBucket, srcEntry, dstBucket, dstEntry, isPart, errs, writeQuorum, readQuorum)
+		undoRename(disks, srcBucket, srcEntry, dstBucket, dstEntry, isPart, errs)
 		return errXLWriteQuorum
 	}
 	// Return on first error, also undo any partially successful rename operations.
-	if errCount, reducedErr := reduceErrs(errs); reducedErr != nil {
-		if errCount < writeQuorum {
-			// Undo all the partial rename operations.
-			undoRename(disks, srcBucket, srcEntry, dstBucket, dstEntry, isPart, errs, writeQuorum, readQuorum)
-			return errXLWriteQuorum
-		}
-		if isErrIgnored(reducedErr, []error{
-			errDiskNotFound,
-			errDiskAccessDenied,
-			errFaultyDisk,
-			errVolumeNotFound,
-		}) {
-			// Return success.
-			return nil
-		}
-		return reducedErr
-	}
-	return nil
+	return reduceErrs(errs, []error{
+		errDiskNotFound,
+		errDiskAccessDenied,
+		errFaultyDisk,
+	})
 }
 
 // renamePart - renames a part of the source object to the destination
 // across all disks in parallel. Additionally if we have errors and do
 // not have a readQuorum partially renamed files are renamed back to
 // its proper location.
-func renamePart(disks []StorageAPI, srcBucket, srcPart, dstBucket, dstPart string, writeQuorum, readQuorum int) error {
+func renamePart(disks []StorageAPI, srcBucket, srcPart, dstBucket, dstPart string, quorum int) error {
 	isPart := true
-	return rename(disks, srcBucket, srcPart, dstBucket, dstPart, isPart, writeQuorum, readQuorum)
+	return rename(disks, srcBucket, srcPart, dstBucket, dstPart, isPart, quorum)
 }
 
 // renameObject - renames all source objects to destination object
 // across all disks in parallel. Additionally if we have errors and do
 // not have a readQuorum partially renamed files are renamed back to
 // its proper location.
-func renameObject(disks []StorageAPI, srcBucket, srcObject, dstBucket, dstObject string, writeQuorum, readQuorum int) error {
+func renameObject(disks []StorageAPI, srcBucket, srcObject, dstBucket, dstObject string, quorum int) error {
 	isPart := false
-	return rename(disks, srcBucket, srcObject, dstBucket, dstObject, isPart, writeQuorum, readQuorum)
+	return rename(disks, srcBucket, srcObject, dstBucket, dstObject, isPart, quorum)
 }
 
 // PutObject - creates an object upon reading from the input stream
@@ -380,28 +374,6 @@ func (xl xlObjects) PutObject(bucket string, object string, size int64, data io.
 	tempErasureObj := path.Join(tmpMetaPrefix, uniqueID, "part.1")
 	minioMetaTmpBucket := path.Join(minioMetaBucket, tmpMetaPrefix)
 	tempObj := uniqueID
-
-	nsMutex.RLock(bucket, object)
-	// Read metadata associated with the object from all disks.
-	partsMetadata, errs := readAllXLMetadata(xl.storageDisks, bucket, object)
-	nsMutex.RUnlock(bucket, object)
-
-	// Do we have write quroum?.
-	if !isDiskQuorum(errs, xl.writeQuorum) {
-		return "", toObjectErr(errXLWriteQuorum, bucket, object)
-	}
-
-	// errFileNotFound is handled specially since it's OK for the object to
-	// not exists in the namespace yet.
-	if errCount, reducedErr := reduceErrs(errs); reducedErr != nil && reducedErr != errFileNotFound {
-		if errCount < xl.writeQuorum {
-			return "", toObjectErr(errXLWriteQuorum, bucket, object)
-		}
-		return "", toObjectErr(reducedErr, bucket, object)
-	}
-
-	// List all online disks.
-	onlineDisks, _ := xl.listOnlineDisks(partsMetadata, errs)
 
 	var mw io.Writer
 	// Initialize md5 writer.
@@ -447,16 +419,21 @@ func (xl xlObjects) PutObject(bucket string, object string, size int64, data io.
 	// Initialize xl meta.
 	xlMeta := newXLMetaV1(object, xl.dataBlocks, xl.parityBlocks)
 
-	// Collect all the previous erasure infos across the disk.
-	var eInfos []erasureInfo
-	for range onlineDisks {
-		eInfos = append(eInfos, xlMeta.Erasure)
-	}
+	onlineDisks := getOrderedDisks(xlMeta.Erasure.Distribution, xl.storageDisks)
 
-	// Erasure code and write across all disks.
-	newEInfos, sizeWritten, err := erasureCreateFile(onlineDisks, minioMetaBucket, tempErasureObj, "part.1", teeReader, eInfos, xl.writeQuorum)
+	// Erasure code data and write across all disks.
+	sizeWritten, checkSums, err := erasureCreateFile(onlineDisks, minioMetaBucket, tempErasureObj, teeReader, xlMeta.Erasure.BlockSize, xlMeta.Erasure.DataBlocks, xlMeta.Erasure.ParityBlocks, bitRotAlgo, xl.writeQuorum)
 	if err != nil {
+		// Create file failed, delete temporary object.
+		xl.deleteObject(minioMetaTmpBucket, tempObj)
 		return "", toObjectErr(err, minioMetaBucket, tempErasureObj)
+	}
+	// Should return IncompleteBody{} error when reader has fewer bytes
+	// than specified in request header.
+	if sizeWritten < size {
+		// Short write, delete temporary object.
+		xl.deleteObject(minioMetaTmpBucket, tempObj)
+		return "", IncompleteBody{}
 	}
 
 	// For size == -1, perhaps client is sending in chunked encoding
@@ -511,13 +488,18 @@ func (xl xlObjects) PutObject(bucket string, object string, size int64, data io.
 	// Check if an object is present as one of the parent dir.
 	// -- FIXME. (needs a new kind of lock).
 	if xl.parentDirIsObject(bucket, path.Dir(object)) {
+		// Parent (in the namespace) is an object, delete temporary object.
+		xl.deleteObject(minioMetaTmpBucket, tempObj)
 		return "", toObjectErr(errFileAccessDenied, bucket, object)
 	}
 
 	// Rename if an object already exists to temporary location.
 	newUniqueID := getUUID()
 	if xl.isObject(bucket, object) {
-		err = renameObject(xl.storageDisks, bucket, object, minioMetaTmpBucket, newUniqueID, xl.writeQuorum, xl.readQuorum)
+		// NOTE: Do not use online disks slice here.
+		// The reason is that existing object should be purged
+		// regardless of `xl.json` status and rolled back in case of errors.
+		err = renameObject(xl.storageDisks, bucket, object, minioMetaTmpBucket, newUniqueID, xl.writeQuorum)
 		if err != nil {
 			return "", toObjectErr(err, bucket, object)
 		}
@@ -531,19 +513,24 @@ func (xl xlObjects) PutObject(bucket string, object string, size int64, data io.
 	// Add the final part.
 	xlMeta.AddObjectPart(1, "part.1", newMD5Hex, xlMeta.Stat.Size)
 
+	partsMetadata := make([]xlMetaV1, len(xl.storageDisks))
 	// Update `xl.json` content on each disks.
 	for index := range partsMetadata {
 		partsMetadata[index] = xlMeta
-		partsMetadata[index].Erasure = newEInfos[index]
+		partsMetadata[index].Erasure.AddCheckSumInfo(checkSumInfo{
+			Name:      "part.1",
+			Hash:      checkSums[index],
+			Algorithm: bitRotAlgo,
+		})
 	}
 
 	// Write unique `xl.json` for each disk.
-	if err = writeUniqueXLMetadata(onlineDisks, minioMetaTmpBucket, tempObj, partsMetadata, xl.writeQuorum, xl.readQuorum); err != nil {
+	if err = writeUniqueXLMetadata(onlineDisks, minioMetaTmpBucket, tempObj, partsMetadata, xl.writeQuorum); err != nil {
 		return "", toObjectErr(err, bucket, object)
 	}
 
 	// Rename the successfully written temporary object to final location.
-	err = renameObject(onlineDisks, minioMetaTmpBucket, tempObj, bucket, object, xl.writeQuorum, xl.readQuorum)
+	err = renameObject(onlineDisks, minioMetaTmpBucket, tempObj, bucket, object, xl.writeQuorum)
 	if err != nil {
 		return "", toObjectErr(err, bucket, object)
 	}

@@ -27,6 +27,7 @@ import (
 	"time"
 
 	jwtgo "github.com/dgrijalva/jwt-go"
+	jwtreq "github.com/dgrijalva/jwt-go/request"
 	"github.com/dustin/go-humanize"
 	"github.com/gorilla/mux"
 	"github.com/gorilla/rpc/v2/json2"
@@ -42,14 +43,16 @@ func isJWTReqAuthenticated(req *http.Request) bool {
 		return false
 	}
 
-	token, e := jwtgo.ParseFromRequest(req, func(token *jwtgo.Token) (interface{}, error) {
+	var reqCallback jwtgo.Keyfunc
+	reqCallback = func(token *jwtgo.Token) (interface{}, error) {
 		if _, ok := token.Method.(*jwtgo.SigningMethodHMAC); !ok {
 			return nil, fmt.Errorf("Unexpected signing method: %v", token.Header["alg"])
 		}
 		return []byte(jwt.SecretAccessKey), nil
-	})
-	if e != nil {
-		errorIf(e, "token parsing failed")
+	}
+	token, err := jwtreq.ParseFromRequest(req, jwtreq.AuthorizationHeaderExtractor, reqCallback)
+	if err != nil {
+		errorIf(err, "token parsing failed")
 		return false
 	}
 	return token.Valid
@@ -71,6 +74,7 @@ type ServerInfoRep struct {
 	MinioMemory   string
 	MinioPlatform string
 	MinioRuntime  string
+	MinioEnvVars  []string
 	UIVersion     string `json:"uiVersion"`
 }
 
@@ -95,6 +99,8 @@ func (web *webAPIHandlers) ServerInfo(r *http.Request, args *WebGenericArgs, rep
 		runtime.GOOS,
 		runtime.GOARCH)
 	goruntime := fmt.Sprintf("Version: %s | CPUs: %s", runtime.Version(), strconv.Itoa(runtime.NumCPU()))
+
+	reply.MinioEnvVars = os.Environ()
 	reply.MinioVersion = minioVersion
 	reply.MinioMemory = mem
 	reply.MinioPlatform = platform
@@ -371,9 +377,32 @@ func (web *webAPIHandlers) Upload(w http.ResponseWriter, r *http.Request) {
 	vars := mux.Vars(r)
 	bucket := vars["bucket"]
 	object := vars["object"]
-	// FIXME: Allow file upload handler to set content-type, content-encoding.
-	if _, err := web.ObjectAPI.PutObject(bucket, object, -1, r.Body, nil); err != nil {
+
+	// Extract incoming metadata if any.
+	metadata := extractMetadataFromHeader(r.Header)
+
+	if _, err := web.ObjectAPI.PutObject(bucket, object, -1, r.Body, metadata); err != nil {
 		writeWebErrorResponse(w, err)
+		return
+	}
+
+	// Fetch object info for notifications.
+	objInfo, err := web.ObjectAPI.GetObjectInfo(bucket, object)
+	if err != nil {
+		errorIf(err, "Unable to fetch object info for \"%s\"", path.Join(bucket, object))
+		return
+	}
+
+	if eventN.IsBucketNotificationSet(bucket) {
+		// Notify object created event.
+		eventNotify(eventData{
+			Type:    ObjectCreatedPut,
+			Bucket:  bucket,
+			ObjInfo: objInfo,
+			ReqParams: map[string]string{
+				"sourceIPAddress": r.RemoteAddr,
+			},
+		})
 	}
 }
 
@@ -382,7 +411,7 @@ func (web *webAPIHandlers) Download(w http.ResponseWriter, r *http.Request) {
 	vars := mux.Vars(r)
 	bucket := vars["bucket"]
 	object := vars["object"]
-	token := r.URL.Query().Get("token")
+	tokenStr := r.URL.Query().Get("token")
 
 	jwt, err := newJWT()
 	if err != nil {
@@ -390,13 +419,13 @@ func (web *webAPIHandlers) Download(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	jwttoken, e := jwtgo.Parse(token, func(token *jwtgo.Token) (interface{}, error) {
+	token, e := jwtgo.Parse(tokenStr, func(token *jwtgo.Token) (interface{}, error) {
 		if _, ok := token.Method.(*jwtgo.SigningMethodHMAC); !ok {
 			return nil, fmt.Errorf("Unexpected signing method: %v", token.Header["alg"])
 		}
 		return []byte(jwt.SecretAccessKey), nil
 	})
-	if e != nil || !jwttoken.Valid {
+	if e != nil || !token.Valid {
 		writeWebErrorResponse(w, errInvalidToken)
 		return
 	}

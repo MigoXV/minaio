@@ -27,7 +27,6 @@ import (
 const (
 	// Erasure related constants.
 	erasureAlgorithmKlauspost = "klauspost/reedsolomon/vandermonde"
-	erasureAlgorithmISAL      = "isa-l/reedsolomon/cauchy"
 )
 
 // objectPartInfo Info of each part kept in the multipart metadata
@@ -53,6 +52,11 @@ type checkSumInfo struct {
 	Hash      string `json:"hash"`
 }
 
+// Constant indicates current bit-rot algo used when creating objects.
+const (
+	bitRotAlgo = "blake2b"
+)
+
 // erasureInfo - carries erasure coding related information, block
 // distribution and checksums.
 type erasureInfo struct {
@@ -65,22 +69,26 @@ type erasureInfo struct {
 	Checksum     []checkSumInfo `json:"checksum,omitempty"`
 }
 
-// IsValid - tells if the erasure info is sane by validating the data
-// blocks, parity blocks and distribution.
-func (e erasureInfo) IsValid() bool {
-	return e.DataBlocks != 0 && e.ParityBlocks != 0 && len(e.Distribution) != 0
-}
-
-// pickValidErasureInfo - picks one valid erasure info content and returns, from a
-// slice of erasure info content. If no value is found this function panics
-// and dies.
-func pickValidErasureInfo(eInfos []erasureInfo) erasureInfo {
-	for _, eInfo := range eInfos {
-		if eInfo.IsValid() {
-			return eInfo
+// AddCheckSum - add checksum of a part.
+func (e *erasureInfo) AddCheckSumInfo(ckSumInfo checkSumInfo) {
+	for i, sum := range e.Checksum {
+		if sum.Name == ckSumInfo.Name {
+			e.Checksum[i] = ckSumInfo
+			return
 		}
 	}
-	panic("Unable to look for valid erasure info content")
+	e.Checksum = append(e.Checksum, ckSumInfo)
+}
+
+// GetCheckSumInfo - get checksum of a part.
+func (e erasureInfo) GetCheckSumInfo(partName string) (ckSum checkSumInfo, err error) {
+	// Return the checksum.
+	for _, sum := range e.Checksum {
+		if sum.Name == partName {
+			return sum, nil
+		}
+	}
+	return checkSumInfo{}, errUnexpected
 }
 
 // statInfo - carries stat information of the object.
@@ -101,7 +109,7 @@ type xlMetaV1 struct {
 		Release string `json:"release"`
 	} `json:"minio"`
 	// Metadata map for current object `xl.json`.
-	Meta map[string]string `json:"meta"`
+	Meta map[string]string `json:"meta,omitempty"`
 	// Captures all the individual object `xl.json`.
 	Parts []objectPartInfo `json:"parts,omitempty"`
 }
@@ -187,10 +195,11 @@ func (m xlMetaV1) ObjectToPartOffset(offset int64) (partIndex int, partOffset in
 // pickValidXLMeta - picks one valid xlMeta content and returns from a
 // slice of xlmeta content. If no value is found this function panics
 // and dies.
-func pickValidXLMeta(xlMetas []xlMetaV1) xlMetaV1 {
-	for _, xlMeta := range xlMetas {
-		if xlMeta.IsValid() {
-			return xlMeta
+func pickValidXLMeta(metaArr []xlMetaV1, modTime time.Time) xlMetaV1 {
+	// Pick latest valid metadata.
+	for _, meta := range metaArr {
+		if meta.IsValid() && meta.Stat.ModTime == modTime {
+			return meta
 		}
 	}
 	panic("Unable to look for valid XL metadata content")
@@ -203,12 +212,13 @@ var objMetadataOpIgnoredErrs = []error{
 	errFaultyDisk,
 	errVolumeNotFound,
 	errFileAccessDenied,
+	errFileNotFound,
 }
 
 // readXLMetadata - returns the object metadata `xl.json` content from
 // one of the disks picked at random.
 func (xl xlObjects) readXLMetadata(bucket, object string) (xlMeta xlMetaV1, err error) {
-	for _, disk := range xl.getLoadBalancedQuorumDisks() {
+	for _, disk := range xl.getLoadBalancedDisks() {
 		if disk == nil {
 			continue
 		}
@@ -225,30 +235,6 @@ func (xl xlObjects) readXLMetadata(bucket, object string) (xlMeta xlMetaV1, err 
 	}
 	// Return error here.
 	return xlMetaV1{}, err
-}
-
-// Undo rename xl metadata, renames successfully renamed `xl.json` back to source location.
-func (xl xlObjects) undoRenameXLMetadata(srcBucket, srcPrefix, dstBucket, dstPrefix string, errs []error) {
-	var wg = &sync.WaitGroup{}
-	srcJSONFile := path.Join(srcPrefix, xlMetaJSONFile)
-	dstJSONFile := path.Join(dstPrefix, xlMetaJSONFile)
-
-	// Undo rename `xl.json` on disks where RenameFile succeeded.
-	for index, disk := range xl.storageDisks {
-		if disk == nil {
-			continue
-		}
-		// Undo rename object in parallel.
-		wg.Add(1)
-		go func(index int, disk StorageAPI) {
-			defer wg.Done()
-			if errs[index] != nil {
-				return
-			}
-			_ = disk.RenameFile(dstBucket, dstJSONFile, srcBucket, srcJSONFile)
-		}(index, disk)
-	}
-	wg.Wait()
 }
 
 // deleteXLMetadata - deletes `xl.json` on a single disk.
@@ -292,7 +278,7 @@ func deleteAllXLMetadata(disks []StorageAPI, bucket, prefix string, errs []error
 }
 
 // writeUniqueXLMetadata - writes unique `xl.json` content for each disk in order.
-func writeUniqueXLMetadata(disks []StorageAPI, bucket, prefix string, xlMetas []xlMetaV1, writeQuorum, readQuorum int) error {
+func writeUniqueXLMetadata(disks []StorageAPI, bucket, prefix string, xlMetas []xlMetaV1, quorum int) error {
 	var wg = &sync.WaitGroup{}
 	var mErrs = make([]error, len(disks))
 
@@ -322,38 +308,17 @@ func writeUniqueXLMetadata(disks []StorageAPI, bucket, prefix string, xlMetas []
 	wg.Wait()
 
 	// Do we have write quorum?.
-	if !isDiskQuorum(mErrs, writeQuorum) {
-		// Validate if we have read quorum.
-		if isDiskQuorum(mErrs, readQuorum) {
-			// Return success.
-			return nil
-		}
+	if !isDiskQuorum(mErrs, quorum) {
 		// Delete all `xl.json` successfully renamed.
 		deleteAllXLMetadata(disks, bucket, prefix, mErrs)
 		return errXLWriteQuorum
 	}
 
-	// Reduce errors and verify quourm and return.
-	if errCount, reducedErr := reduceErrs(mErrs); reducedErr != nil {
-		if errCount < writeQuorum {
-			// Delete all `xl.json` successfully renamed.
-			deleteAllXLMetadata(disks, bucket, prefix, mErrs)
-			return errXLWriteQuorum
-		}
-		if isErrIgnored(reducedErr, []error{
-			errDiskNotFound,
-			errDiskAccessDenied,
-			errFaultyDisk,
-			errVolumeNotFound,
-		}) {
-			// Success.
-			return nil
-		}
-		return reducedErr
-	}
-
-	// Success.
-	return nil
+	return reduceErrs(mErrs, []error{
+		errDiskNotFound,
+		errFaultyDisk,
+		errDiskAccessDenied,
+	})
 }
 
 // writeSameXLMetadata - write `xl.json` on all disks in order.
@@ -388,36 +353,14 @@ func writeSameXLMetadata(disks []StorageAPI, bucket, prefix string, xlMeta xlMet
 
 	// Do we have write Quorum?.
 	if !isDiskQuorum(mErrs, writeQuorum) {
-		// Do we have readQuorum?.
-		if isDiskQuorum(mErrs, readQuorum) {
-			// Return success.
-			return nil
-		}
 		// Delete all `xl.json` successfully renamed.
 		deleteAllXLMetadata(disks, bucket, prefix, mErrs)
 		return errXLWriteQuorum
 	}
 
-	// Reduce errors and verify quourm and return.
-	if errCount, reducedErr := reduceErrs(mErrs); reducedErr != nil {
-		if errCount < writeQuorum {
-			// Delete all `xl.json` successfully renamed.
-			deleteAllXLMetadata(disks, bucket, prefix, mErrs)
-			return errXLWriteQuorum
-		}
-		// Ignore specific errors if we are under write quorum.
-		if isErrIgnored(reducedErr, []error{
-			errDiskNotFound,
-			errDiskAccessDenied,
-			errFaultyDisk,
-			errVolumeNotFound,
-		}) {
-			// Success.
-			return nil
-		}
-		return reducedErr
-	}
-
-	// Success.
-	return nil
+	return reduceErrs(mErrs, []error{
+		errDiskNotFound,
+		errFaultyDisk,
+		errDiskAccessDenied,
+	})
 }

@@ -90,22 +90,6 @@ type serverCmdConfig struct {
 	ignoredDisks []string
 }
 
-// configureServer configure a new server instance
-func configureServer(srvCmdConfig serverCmdConfig) *http.Server {
-	// Minio server config
-	apiServer := &http.Server{
-		Addr: srvCmdConfig.serverAddr,
-		// Adding timeout of 10 minutes for unresponsive client connections.
-		ReadTimeout:    10 * time.Minute,
-		WriteTimeout:   10 * time.Minute,
-		Handler:        configureServerHandler(srvCmdConfig),
-		MaxHeaderBytes: 1 << 20,
-	}
-
-	// Returns configured HTTP server.
-	return apiServer
-}
-
 // getListenIPs - gets all the ips to listen on.
 func getListenIPs(httpServerConf *http.Server) (hosts []string, port string) {
 	host, port, err := net.SplitHostPort(httpServerConf.Addr)
@@ -152,14 +136,13 @@ func finalizeEndpoints(tls bool, apiServer *http.Server) (endPoints []string) {
 
 // initServerConfig initialize server config.
 func initServerConfig(c *cli.Context) {
-	// Save new config.
-	err := serverConfig.Save()
-	fatalIf(err, "Unable to save config.")
+	// Create certs path.
+	err := createCertsPath()
+	fatalIf(err, "Unable to create \"certs\" directory.")
 
 	// Fetch max conn limit from environment variable.
 	if maxConnStr := os.Getenv("MINIO_MAXCONN"); maxConnStr != "" {
 		// We need to parse to its integer value.
-		var err error
 		globalMaxConn, err = strconv.Atoi(maxConnStr)
 		fatalIf(err, "Unable to convert MINIO_MAXCONN=%s environment variable into its integer value.", maxConnStr)
 	}
@@ -167,7 +150,6 @@ func initServerConfig(c *cli.Context) {
 	// Fetch max cache size from environment variable.
 	if maxCacheSizeStr := os.Getenv("MINIO_CACHE_SIZE"); maxCacheSizeStr != "" {
 		// We need to parse cache size to its integer value.
-		var err error
 		globalMaxCacheSize, err = strconvBytes(maxCacheSizeStr)
 		fatalIf(err, "Unable to convert MINIO_CACHE_SIZE=%s environment variable into its integer value.", maxCacheSizeStr)
 	}
@@ -175,7 +157,6 @@ func initServerConfig(c *cli.Context) {
 	// Fetch cache expiry from environment variable.
 	if cacheExpiryStr := os.Getenv("MINIO_CACHE_EXPIRY"); cacheExpiryStr != "" {
 		// We need to parse cache expiry to its time.Duration value.
-		var err error
 		globalCacheExpiry, err = time.ParseDuration(cacheExpiryStr)
 		fatalIf(err, "Unable to convert MINIO_CACHE_EXPIRY=%s environment variable into its time.Duration value.", cacheExpiryStr)
 	}
@@ -192,15 +173,24 @@ func initServerConfig(c *cli.Context) {
 		if !isValidSecretKey.MatchString(secretKey) {
 			fatalIf(errInvalidArgument, "Invalid secret key.")
 		}
+		// Set new credentials.
 		serverConfig.SetCredential(credential{
 			AccessKeyID:     accessKey,
 			SecretAccessKey: secretKey,
 		})
+		// Save new config.
+		err = serverConfig.Save()
+		fatalIf(err, "Unable to save config.")
 	}
 
 	// Set maxOpenFiles, This is necessary since default operating
 	// system limits of 1024, 2048 are not enough for Minio server.
 	setMaxOpenFiles()
+	// Set maxMemory, This is necessary since default operating
+	// system limits might be changed and we need to make sure we
+	// do not crash the server so the set the maxCacheSize appropriately.
+	setMaxMemory()
+
 	// Do not fail if this is not allowed, lower limits are fine as well.
 }
 
@@ -244,7 +234,9 @@ func serverMain(c *cli.Context) {
 	serverAddress := c.String("address")
 
 	// Check if requested port is available.
-	checkPortAvailability(getPort(serverAddress))
+	port := getPort(serverAddress)
+	err := checkPortAvailability(port)
+	fatalIf(err, "Port unavailable %d", port)
 
 	// Disks to be ignored in server init, to skip format healing.
 	ignoredDisks := strings.Split(c.String("ignore-disks"), ",")
@@ -253,20 +245,27 @@ func serverMain(c *cli.Context) {
 	disks := c.Args()
 
 	// Configure server.
-	apiServer := configureServer(serverCmdConfig{
+	handler := configureServerHandler(serverCmdConfig{
 		serverAddr:   serverAddress,
 		disks:        disks,
 		ignoredDisks: ignoredDisks,
 	})
 
+	apiServer := NewMuxServer(serverAddress, handler)
+
 	// Fetch endpoints which we are going to serve from.
-	endPoints := finalizeEndpoints(tls, apiServer)
+	endPoints := finalizeEndpoints(tls, &apiServer.Server)
 
 	// Prints the formatted startup message.
 	printStartupMessage(endPoints)
 
+	// Register generic callbacks.
+	globalShutdownCBs.AddGenericCB(func() errCode {
+		// apiServer.Stop()
+		return exitSuccess
+	})
+
 	// Start server.
-	var err error
 	// Configure TLS if certs are available.
 	if tls {
 		err = apiServer.ListenAndServeTLS(mustGetCertFile(), mustGetKeyFile())
@@ -274,5 +273,6 @@ func serverMain(c *cli.Context) {
 		// Fallback to http.
 		err = apiServer.ListenAndServe()
 	}
+
 	fatalIf(err, "Failed to start minio server.")
 }
