@@ -95,13 +95,7 @@ func checkSufficientDisks(disks []string) error {
 
 // isDiskFound - validates if the disk is found in a list of input disks.
 func isDiskFound(disk string, disks []string) bool {
-	for _, d := range disks {
-		// Disk found return
-		if disk == d {
-			return true
-		}
-	}
-	return false
+	return contains(disks, disk)
 }
 
 // newXLObjects - initialize new xl object layer.
@@ -140,7 +134,7 @@ func newXLObjects(disks, ignoredDisks []string) (ObjectLayer, error) {
 
 	// Initialize meta volume, if volume already exists ignores it.
 	if err := initMetaVolume(storageDisks); err != nil {
-		return nil, fmt.Errorf("Unable to initialize '.minio' meta volume, %s", err)
+		return nil, fmt.Errorf("Unable to initialize '.minio.sys' meta volume, %s", err)
 	}
 
 	// Handles different cases properly.
