@@ -17,72 +17,96 @@
 package cmd
 
 import (
-	"bufio"
-	"bytes"
-	"runtime/debug"
+	"fmt"
+	"path"
+	"runtime"
 	"strings"
+	"sync"
 
 	"github.com/Sirupsen/logrus"
 )
 
 type fields map[string]interface{}
 
-var log = logrus.New() // Default console logger.
+var log = struct {
+	loggers []*logrus.Logger // All registered loggers.
+	mu      sync.Mutex
+}{}
 
 // logger carries logging configuration for various supported loggers.
 // Currently supported loggers are
 //
 //   - console [default]
 //   - file
-//   - syslog
 type logger struct {
 	Console consoleLogger `json:"console"`
 	File    fileLogger    `json:"file"`
-	Syslog  syslogLogger  `json:"syslog"`
 	// Add new loggers here.
 }
 
-// stackInfo returns printable stack trace.
-func stackInfo() string {
-	// Convert stack-trace bytes to io.Reader.
-	rawStack := bufio.NewReader(bytes.NewBuffer(debug.Stack()))
-	// Skip stack trace lines until our real caller.
-	for i := 0; i <= 4; i++ {
-		rawStack.ReadLine()
+// Get file, line, function name of the caller.
+func callerSource() string {
+	pc, file, line, success := runtime.Caller(2)
+	if !success {
+		file = "<unknown>"
+		line = 0
 	}
-
-	// Read the rest of useful stack trace.
-	stackBuf := new(bytes.Buffer)
-	stackBuf.ReadFrom(rawStack)
-
-	// Strip GOPATH of the build system and return.
-	return strings.Replace(stackBuf.String(), GOPATH+"/src/", "", -1)
+	file = path.Base(file)
+	name := runtime.FuncForPC(pc).Name()
+	name = strings.TrimPrefix(name, "github.com/minio/minio/cmd.")
+	return fmt.Sprintf("[%s:%d:%s()]", file, line, name)
 }
 
 // errorIf synonymous with fatalIf but doesn't exit on error != nil
 func errorIf(err error, msg string, data ...interface{}) {
-	if err == nil {
+	if err == nil || !isErrLogged(err) {
 		return
 	}
+	source := callerSource()
 	fields := logrus.Fields{
-		"cause": err.Error(),
+		"source": source,
+		"cause":  err.Error(),
 	}
-	if globalTrace {
-		fields["stack"] = "\n" + stackInfo()
+	if e, ok := err.(*Error); ok {
+		fields["stack"] = strings.Join(e.Trace(), " ")
 	}
-	log.WithFields(fields).Errorf(msg, data...)
+
+	for _, log := range log.loggers {
+		log.WithFields(fields).Errorf(msg, data...)
+	}
 }
 
 // fatalIf wrapper function which takes error and prints jsonic error messages.
 func fatalIf(err error, msg string, data ...interface{}) {
-	if err == nil {
+	if err == nil || !isErrLogged(err) {
 		return
 	}
+	source := callerSource()
 	fields := logrus.Fields{
-		"cause": err.Error(),
+		"source": source,
+		"cause":  err.Error(),
 	}
-	if globalTrace {
-		fields["stack"] = "\n" + stackInfo()
+	if e, ok := err.(*Error); ok {
+		fields["stack"] = strings.Join(e.Trace(), " ")
 	}
-	log.WithFields(fields).Fatalf(msg, data...)
+	for _, log := range log.loggers {
+		log.WithFields(fields).Fatalf(msg, data...)
+	}
+}
+
+// returns false if error is not supposed to be logged.
+func isErrLogged(err error) (ok bool) {
+	ok = true
+	err = errorCause(err)
+	switch err.(type) {
+	case BucketNotFound, BucketNotEmpty, BucketExists:
+		ok = false
+	case ObjectNotFound, ObjectExistsAsDirectory:
+		ok = false
+	case BucketPolicyNotFound, InvalidUploadID:
+		ok = false
+	case BadDigest:
+		ok = false
+	}
+	return ok
 }

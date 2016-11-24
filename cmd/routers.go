@@ -17,109 +17,105 @@
 package cmd
 
 import (
-	"errors"
 	"net/http"
-	"os"
-	"strings"
 
 	router "github.com/gorilla/mux"
 )
 
-// newObjectLayer - initialize any object layer depending on the number of disks.
-func newObjectLayer(disks, ignoredDisks []string) (ObjectLayer, error) {
-	if len(disks) == 1 {
-		exportPath := disks[0]
-		// Initialize FS object layer.
-		return newFSObjects(exportPath)
-	}
-	// Initialize XL object layer.
-	objAPI, err := newXLObjects(disks, ignoredDisks)
-	if err == errXLWriteQuorum {
-		return objAPI, errors.New("Disks are different with last minio server run.")
-	}
-	return objAPI, err
+func newObjectLayerFn() ObjectLayer {
+	globalObjLayerMutex.Lock()
+	defer globalObjLayerMutex.Unlock()
+	return globalObjectAPI
 }
 
-// configureServer handler returns final handler for the http server.
-func configureServerHandler(srvCmdConfig serverCmdConfig) http.Handler {
-	// Initialize name space lock.
-	initNSLock()
+// newObjectLayer - initialize any object layer depending on the number of disks.
+func newObjectLayer(storageDisks []StorageAPI) (ObjectLayer, error) {
+	var objAPI ObjectLayer
+	var err error
+	if len(storageDisks) == 1 {
+		// Initialize FS object layer.
+		objAPI, err = newFSObjects(storageDisks[0])
+	} else {
+		// Initialize XL object layer.
+		objAPI, err = newXLObjects(storageDisks)
+	}
+	if err != nil {
+		return nil, err
+	}
 
-	objAPI, err := newObjectLayer(srvCmdConfig.disks, srvCmdConfig.ignoredDisks)
-	fatalIf(err, "Unable to intialize object layer.")
+	// The following actions are performed here, so that any
+	// requests coming in early in the bootup sequence don't fail
+	// unexpectedly - e.g. if initEventNotifier was initialized
+	// after this function completes, an event could be generated
+	// before the notification system is ready, causing event
+	// drops or crashes.
 
 	// Migrate bucket policy from configDir to .minio.sys/buckets/
 	err = migrateBucketPolicyConfig(objAPI)
-	fatalIf(err, "Unable to migrate bucket policy from config directory")
+	if err != nil {
+		errorIf(err, "Unable to migrate bucket policy from config directory")
+		return nil, err
+	}
 
 	err = cleanupOldBucketPolicyConfigs()
-	fatalIf(err, "Unable to clean up bucket policy from config directory.")
-
-	// Initialize storage rpc server.
-	storageRPC, err := newRPCServer(srvCmdConfig.disks[0]) // FIXME: should only have one path.
-	fatalIf(err, "Unable to initialize storage RPC server.")
-
-	// Initialize API.
-	apiHandlers := objectAPIHandlers{
-		ObjectAPI: objAPI,
+	if err != nil {
+		errorIf(err, "Unable to clean up bucket policy from config directory.")
+		return nil, err
 	}
 
-	// Initialize Web.
-	webHandlers := &webAPIHandlers{
-		ObjectAPI: objAPI,
-	}
-
-	// Initialize Controller.
-	ctrlHandlers := &controllerAPIHandlers{
-		ObjectAPI: objAPI,
-	}
-
-	// Initialize and monitor shutdown signals.
-	err = initGracefulShutdown(os.Exit)
-	fatalIf(err, "Unable to initialize graceful shutdown operation")
-
-	// Register the callback that should be called when the process shuts down.
-	globalShutdownCBs.AddObjectLayerCB(func() errCode {
-		if sErr := objAPI.Shutdown(); sErr != nil {
-			return exitFailure
-		}
-		return exitSuccess
-	})
+	// Initialize and load bucket policies.
+	err = initBucketPolicies(objAPI)
+	fatalIf(err, "Unable to load all bucket policies.")
 
 	// Initialize a new event notifier.
 	err = initEventNotifier(objAPI)
-	fatalIf(err, "Unable to initialize event notification queue")
+	fatalIf(err, "Unable to initialize event notification.")
 
-	// Initialize a new bucket policies.
-	err = initBucketPolicies(objAPI)
-	fatalIf(err, "Unable to load all bucket policies")
+	// Success.
+	return objAPI, nil
+}
 
-	// Initialize router.
-	mux := router.NewRouter()
+// configureServer handler returns final handler for the http server.
+func configureServerHandler(srvCmdConfig serverCmdConfig) (http.Handler, error) {
+	// Initialize router. `SkipClean(true)` stops gorilla/mux from
+	// normalizing URL path minio/minio#3256
+	mux := router.NewRouter().SkipClean(true)
 
-	// Register all routers.
-	registerStorageRPCRouter(mux, storageRPC)
+	// Initialize distributed NS lock.
+	if globalIsDistXL {
+		// Register storage rpc router only if its a distributed setup.
+		err := registerStorageRPCRouters(mux, srvCmdConfig)
+		if err != nil {
+			return nil, err
+		}
 
-	// FIXME: till net/rpc auth is brought in "minio control" can be enabled only though
-	// this env variable.
-	if os.Getenv("MINIO_CONTROL") != "" {
-		registerControlRPCRouter(mux, ctrlHandlers)
+		// Register distributed namespace lock.
+		err = registerDistNSLockRouter(mux, srvCmdConfig)
+		if err != nil {
+			return nil, err
+		}
 	}
 
-	// set environmental variable MINIO_BROWSER=off to disable minio web browser.
-	// By default minio web browser is enabled.
-	if !strings.EqualFold(os.Getenv("MINIO_BROWSER"), "off") {
-		registerWebRouter(mux, webHandlers)
+	// Register S3 peer communication router.
+	err := registerS3PeerRPCRouter(mux)
+	if err != nil {
+		return nil, err
 	}
 
-	registerAPIRouter(mux, apiHandlers)
-	// Add new routers here.
+	// Register RPC router for web related calls.
+	if err = registerBrowserPeerRPCRouter(mux); err != nil {
+		return nil, err
+	}
 
-	// List of some generic handlers which are applied for all
-	// incoming requests.
+	if err = registerWebRouter(mux); err != nil {
+		return nil, err
+	}
+
+	// Add API router.
+	registerAPIRouter(mux)
+
+	// List of some generic handlers which are applied for all incoming requests.
 	var handlerFns = []HandlerFunc{
-		// Limits the number of concurrent http requests.
-		setRateLimitHandler,
 		// Limits all requests size to a maximum fixed limit
 		setRequestSizeLimitHandler,
 		// Adds 'crossdomain.xml' policy handler to serve legacy flash clients.
@@ -145,5 +141,5 @@ func configureServerHandler(srvCmdConfig serverCmdConfig) http.Handler {
 	}
 
 	// Register rest of the handlers.
-	return registerHandlers(mux, handlerFns...)
+	return registerHandlers(mux, handlerFns...), nil
 }

@@ -56,28 +56,29 @@ func (u *uploadsV1) AddUploadID(uploadID string, initiated time.Time) {
 	sort.Sort(byInitiatedTime(u.Uploads))
 }
 
-// Index - returns the index of matching the upload id.
-func (u uploadsV1) Index(uploadID string) int {
-	for i, u := range u.Uploads {
-		if u.UploadID == uploadID {
-			return i
+// RemoveUploadID - removes upload id from uploads metadata.
+func (u *uploadsV1) RemoveUploadID(uploadID string) {
+	// If the uploadID is absent, we do nothing.
+	for i, uInfo := range u.Uploads {
+		if uInfo.UploadID == uploadID {
+			u.Uploads = append(u.Uploads[:i], u.Uploads[i+1:]...)
+			break
 		}
 	}
-	return -1
 }
 
 // readUploadsJSON - get all the saved uploads JSON.
 func readUploadsJSON(bucket, object string, disk StorageAPI) (uploadIDs uploadsV1, err error) {
-	uploadJSONPath := path.Join(mpartMetaPrefix, bucket, object, uploadsJSONFile)
+	uploadJSONPath := path.Join(bucket, object, uploadsJSONFile)
 	// Reads entire `uploads.json`.
-	buf, err := disk.ReadAll(minioMetaBucket, uploadJSONPath)
+	buf, err := disk.ReadAll(minioMetaMultipartBucket, uploadJSONPath)
 	if err != nil {
-		return uploadsV1{}, err
+		return uploadsV1{}, traceError(err)
 	}
 
 	// Decode `uploads.json`.
 	if err = json.Unmarshal(buf, &uploadIDs); err != nil {
-		return uploadsV1{}, err
+		return uploadsV1{}, traceError(err)
 	}
 
 	// Success.
@@ -92,25 +93,48 @@ func newUploadsV1(format string) uploadsV1 {
 	return uploadIDs
 }
 
+func writeUploadJSON(u *uploadsV1, uploadsPath, tmpPath string, disk StorageAPI) error {
+	// Serialize to prepare to write to disk.
+	uplBytes, wErr := json.Marshal(&u)
+	if wErr != nil {
+		return traceError(wErr)
+	}
+
+	// Write `uploads.json` to disk. First to tmp location and
+	// then rename.
+	if wErr = disk.AppendFile(minioMetaTmpBucket, tmpPath, uplBytes); wErr != nil {
+		return traceError(wErr)
+	}
+	wErr = disk.RenameFile(minioMetaTmpBucket, tmpPath, minioMetaMultipartBucket, uploadsPath)
+	if wErr != nil {
+		if dErr := disk.DeleteFile(minioMetaTmpBucket, tmpPath); dErr != nil {
+			// we return the most recent error.
+			return traceError(dErr)
+		}
+		return traceError(wErr)
+	}
+	return nil
+}
+
 // Wrapper which removes all the uploaded parts.
 func cleanupUploadedParts(bucket, object, uploadID string, storageDisks ...StorageAPI) error {
 	var errs = make([]error, len(storageDisks))
 	var wg = &sync.WaitGroup{}
 
 	// Construct uploadIDPath.
-	uploadIDPath := path.Join(mpartMetaPrefix, bucket, object, uploadID)
+	uploadIDPath := path.Join(bucket, object, uploadID)
 
 	// Cleanup uploadID for all disks.
 	for index, disk := range storageDisks {
 		if disk == nil {
-			errs[index] = errDiskNotFound
+			errs[index] = traceError(errDiskNotFound)
 			continue
 		}
 		wg.Add(1)
 		// Cleanup each uploadID in a routine.
 		go func(index int, disk StorageAPI) {
 			defer wg.Done()
-			err := cleanupDir(disk, minioMetaBucket, uploadIDPath)
+			err := cleanupDir(disk, minioMetaMultipartBucket, uploadIDPath)
 			if err != nil {
 				errs[index] = err
 				return

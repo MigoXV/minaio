@@ -17,179 +17,142 @@
 package cmd
 
 import (
-	"encoding/json"
 	"path"
 	"sync"
 	"time"
 )
 
-// updateUploadsJSON - update `uploads.json` with new uploadsJSON for all disks.
-func (xl xlObjects) updateUploadsJSON(bucket, object string, uploadsJSON uploadsV1) (err error) {
-	uploadsPath := path.Join(mpartMetaPrefix, bucket, object, uploadsJSONFile)
-	uniqueID := getUUID()
-	tmpUploadsPath := path.Join(tmpMetaPrefix, uniqueID)
-	var errs = make([]error, len(xl.storageDisks))
-	var wg = &sync.WaitGroup{}
+// updateUploadJSON - add or remove upload ID info in all `uploads.json`.
+func (xl xlObjects) updateUploadJSON(bucket, object, uploadID string, initiated time.Time, isRemove bool) error {
+	uploadsPath := path.Join(bucket, object, uploadsJSONFile)
+	tmpUploadsPath := mustGetUUID()
 
-	// Update `uploads.json` for all the disks.
+	// slice to store errors from disks
+	errs := make([]error, len(xl.storageDisks))
+	// slice to store if it is a delete operation on a disk
+	isDelete := make([]bool, len(xl.storageDisks))
+
+	wg := sync.WaitGroup{}
 	for index, disk := range xl.storageDisks {
 		if disk == nil {
-			errs[index] = errDiskNotFound
+			errs[index] = traceError(errDiskNotFound)
 			continue
 		}
+		// Update `uploads.json` in a go routine.
 		wg.Add(1)
-		// Update `uploads.json` in routine.
 		go func(index int, disk StorageAPI) {
 			defer wg.Done()
-			uploadsBytes, wErr := json.Marshal(uploadsJSON)
-			if wErr != nil {
-				errs[index] = wErr
+
+			// read and parse uploads.json on this disk
+			uploadsJSON, err := readUploadsJSON(bucket, object, disk)
+			if errorCause(err) == errFileNotFound {
+				// If file is not found, we assume an
+				// default (empty) upload info.
+				uploadsJSON, err = newUploadsV1("xl"), nil
+			}
+			// If we have a read error, we store error and
+			// exit.
+			if err != nil {
+				errs[index] = err
 				return
 			}
-			if wErr = disk.AppendFile(minioMetaBucket, tmpUploadsPath, uploadsBytes); wErr != nil {
-				errs[index] = wErr
-				return
+
+			if !isRemove {
+				// Add the uploadID
+				uploadsJSON.AddUploadID(uploadID, initiated)
+			} else {
+				// Remove the upload ID
+				uploadsJSON.RemoveUploadID(uploadID)
+				if len(uploadsJSON.Uploads) == 0 {
+					isDelete[index] = true
+				}
 			}
-			if wErr = disk.RenameFile(minioMetaBucket, tmpUploadsPath, minioMetaBucket, uploadsPath); wErr != nil {
-				errs[index] = wErr
-				return
+
+			// For delete, rename to tmp, for the
+			// possibility of recovery in case of quorum
+			// failure.
+			if !isDelete[index] {
+				errs[index] = writeUploadJSON(&uploadsJSON, uploadsPath, tmpUploadsPath, disk)
+			} else {
+				wErr := disk.RenameFile(minioMetaMultipartBucket, uploadsPath, minioMetaTmpBucket, tmpUploadsPath)
+				if wErr != nil {
+					errs[index] = traceError(wErr)
+				}
+
 			}
 		}(index, disk)
 	}
 
-	// Wait for all the routines to finish updating `uploads.json`
+	// Wait for all the writes to finish.
 	wg.Wait()
 
-	// Count all the errors and validate if we have write quorum.
+	// Do we have write quorum?
 	if !isDiskQuorum(errs, xl.writeQuorum) {
-		// Do we have readQuorum?.
-		if isDiskQuorum(errs, xl.readQuorum) {
-			return nil
-		}
-		// Rename `uploads.json` left over back to tmp location.
+		// No quorum. Perform cleanup on the minority of disks
+		// on which the operation succeeded.
+
+		// There are two cases:
+		//
+		// 1. uploads.json file was updated -> we delete the
+		//    file that we successfully overwrote on the
+		//    minority of disks, so that the failed quorum
+		//    operation is not partially visible.
+		//
+		// 2. uploads.json was deleted -> in this case since
+		//    the delete failed, we restore from tmp.
 		for index, disk := range xl.storageDisks {
-			if disk == nil {
+			if disk == nil || errs[index] != nil {
 				continue
 			}
-			// Undo rename `uploads.json` in parallel.
 			wg.Add(1)
 			go func(index int, disk StorageAPI) {
 				defer wg.Done()
-				if errs[index] != nil {
-					return
+				if !isDelete[index] {
+					_ = disk.DeleteFile(
+						minioMetaMultipartBucket,
+						uploadsPath,
+					)
+				} else {
+					_ = disk.RenameFile(
+						minioMetaTmpBucket, tmpUploadsPath,
+						minioMetaMultipartBucket, uploadsPath,
+					)
 				}
-				_ = disk.RenameFile(minioMetaBucket, uploadsPath, minioMetaBucket, tmpUploadsPath)
 			}(index, disk)
 		}
 		wg.Wait()
-		return errXLWriteQuorum
+		return traceError(errXLWriteQuorum)
+	}
+
+	// we do have quorum, so in case of delete upload.json file
+	// operation, we purge from tmp.
+	for index, disk := range xl.storageDisks {
+		if disk == nil || !isDelete[index] {
+			continue
+		}
+		wg.Add(1)
+		go func(index int, disk StorageAPI) {
+			defer wg.Done()
+			// isDelete[index] = true at this point.
+			_ = disk.DeleteFile(minioMetaTmpBucket, tmpUploadsPath)
+		}(index, disk)
+	}
+	wg.Wait()
+
+	if reducedErr := reduceWriteQuorumErrs(errs, objectOpIgnoredErrs, xl.writeQuorum); reducedErr != nil {
+		return reducedErr
 	}
 	return nil
 }
 
-// Reads uploads.json from any of the load balanced disks.
-func (xl xlObjects) readUploadsJSON(bucket, object string) (uploadsJSON uploadsV1, err error) {
-	for _, disk := range xl.getLoadBalancedDisks() {
-		if disk == nil {
-			continue
-		}
-		uploadsJSON, err = readUploadsJSON(bucket, object, disk)
-		if err == nil {
-			return uploadsJSON, nil
-		}
-		if isErrIgnored(err, objMetadataOpIgnoredErrs) {
-			continue
-		}
-		break
-	}
-	return uploadsV1{}, err
+// addUploadID - add upload ID and its initiated time to 'uploads.json'.
+func (xl xlObjects) addUploadID(bucket, object string, uploadID string, initiated time.Time) error {
+	return xl.updateUploadJSON(bucket, object, uploadID, initiated, false)
 }
 
-// writeUploadJSON - create `uploads.json` or update it with new uploadID.
-func (xl xlObjects) writeUploadJSON(bucket, object, uploadID string, initiated time.Time) (err error) {
-	uploadsPath := path.Join(mpartMetaPrefix, bucket, object, uploadsJSONFile)
-	uniqueID := getUUID()
-	tmpUploadsPath := path.Join(tmpMetaPrefix, uniqueID)
-
-	var errs = make([]error, len(xl.storageDisks))
-	var wg = &sync.WaitGroup{}
-
-	// Reads `uploads.json` and returns error.
-	uploadsJSON, err := xl.readUploadsJSON(bucket, object)
-	if err != nil {
-		if err != errFileNotFound {
-			return err
-		}
-		// Set uploads format to `xl` otherwise.
-		uploadsJSON = newUploadsV1("xl")
-	}
-	// Add a new upload id.
-	uploadsJSON.AddUploadID(uploadID, initiated)
-
-	// Update `uploads.json` on all disks.
-	for index, disk := range xl.storageDisks {
-		if disk == nil {
-			errs[index] = errDiskNotFound
-			continue
-		}
-		wg.Add(1)
-		// Update `uploads.json` in a routine.
-		go func(index int, disk StorageAPI) {
-			defer wg.Done()
-			uploadsJSONBytes, wErr := json.Marshal(&uploadsJSON)
-			if wErr != nil {
-				errs[index] = wErr
-				return
-			}
-			// Write `uploads.json` to disk.
-			if wErr = disk.AppendFile(minioMetaBucket, tmpUploadsPath, uploadsJSONBytes); wErr != nil {
-				errs[index] = wErr
-				return
-			}
-			wErr = disk.RenameFile(minioMetaBucket, tmpUploadsPath, minioMetaBucket, uploadsPath)
-			if wErr != nil {
-				if dErr := disk.DeleteFile(minioMetaBucket, tmpUploadsPath); dErr != nil {
-					errs[index] = dErr
-					return
-				}
-				errs[index] = wErr
-				return
-			}
-			errs[index] = nil
-		}(index, disk)
-	}
-
-	// Wait here for all the writes to finish.
-	wg.Wait()
-
-	// Do we have write quorum?.
-	if !isDiskQuorum(errs, xl.writeQuorum) {
-		// Rename `uploads.json` left over back to tmp location.
-		for index, disk := range xl.storageDisks {
-			if disk == nil {
-				continue
-			}
-			// Undo rename `uploads.json` in parallel.
-			wg.Add(1)
-			go func(index int, disk StorageAPI) {
-				defer wg.Done()
-				if errs[index] != nil {
-					return
-				}
-				_ = disk.RenameFile(minioMetaBucket, uploadsPath, minioMetaBucket, tmpUploadsPath)
-			}(index, disk)
-		}
-		wg.Wait()
-		return errXLWriteQuorum
-	}
-
-	// Ignored errors list.
-	ignoredErrs := []error{
-		errDiskNotFound,
-		errFaultyDisk,
-		errDiskAccessDenied,
-	}
-	return reduceErrs(errs, ignoredErrs)
+// removeUploadID - remove upload ID in 'uploads.json'.
+func (xl xlObjects) removeUploadID(bucket, object string, uploadID string) error {
+	return xl.updateUploadJSON(bucket, object, uploadID, time.Time{}, true)
 }
 
 // Returns if the prefix is a multipart upload.
@@ -213,13 +176,13 @@ func (xl xlObjects) isMultipartUpload(bucket, prefix string) bool {
 
 // isUploadIDExists - verify if a given uploadID exists and is valid.
 func (xl xlObjects) isUploadIDExists(bucket, object, uploadID string) bool {
-	uploadIDPath := path.Join(mpartMetaPrefix, bucket, object, uploadID)
-	return xl.isObject(minioMetaBucket, uploadIDPath)
+	uploadIDPath := path.Join(bucket, object, uploadID)
+	return xl.isObject(minioMetaMultipartBucket, uploadIDPath)
 }
 
 // Removes part given by partName belonging to a mulitpart upload from minioMetaBucket
 func (xl xlObjects) removeObjectPart(bucket, object, uploadID, partName string) {
-	curpartPath := path.Join(mpartMetaPrefix, bucket, object, uploadID, partName)
+	curpartPath := path.Join(bucket, object, uploadID, partName)
 	wg := sync.WaitGroup{}
 	for i, disk := range xl.storageDisks {
 		if disk == nil {
@@ -231,7 +194,7 @@ func (xl xlObjects) removeObjectPart(bucket, object, uploadID, partName string) 
 			// Ignoring failure to remove parts that weren't present in CompleteMultipartUpload
 			// requests. xl.json is the authoritative source of truth on which parts constitute
 			// the object. The presence of parts that don't belong in the object doesn't affect correctness.
-			_ = disk.DeleteFile(minioMetaBucket, curpartPath)
+			_ = disk.DeleteFile(minioMetaMultipartBucket, curpartPath)
 		}(i, disk)
 	}
 	wg.Wait()
@@ -239,16 +202,16 @@ func (xl xlObjects) removeObjectPart(bucket, object, uploadID, partName string) 
 
 // statPart - returns fileInfo structure for a successful stat on part file.
 func (xl xlObjects) statPart(bucket, object, uploadID, partName string) (fileInfo FileInfo, err error) {
-	partNamePath := path.Join(mpartMetaPrefix, bucket, object, uploadID, partName)
+	partNamePath := path.Join(bucket, object, uploadID, partName)
 	for _, disk := range xl.getLoadBalancedDisks() {
 		if disk == nil {
 			continue
 		}
-		fileInfo, err = disk.StatFile(minioMetaBucket, partNamePath)
+		fileInfo, err = disk.StatFile(minioMetaMultipartBucket, partNamePath)
 		if err == nil {
 			return fileInfo, nil
 		}
-
+		err = traceError(err)
 		// For any reason disk was deleted or goes offline we continue to next disk.
 		if isErrIgnored(err, objMetadataOpIgnoredErrs) {
 			continue
@@ -261,7 +224,7 @@ func (xl xlObjects) statPart(bucket, object, uploadID, partName string) (fileInf
 }
 
 // commitXLMetadata - commit `xl.json` from source prefix to destination prefix in the given slice of disks.
-func commitXLMetadata(disks []StorageAPI, srcPrefix, dstPrefix string, quorum int) error {
+func commitXLMetadata(disks []StorageAPI, srcBucket, srcPrefix, dstBucket, dstPrefix string, quorum int) error {
 	var wg = &sync.WaitGroup{}
 	var mErrs = make([]error, len(disks))
 
@@ -271,7 +234,7 @@ func commitXLMetadata(disks []StorageAPI, srcPrefix, dstPrefix string, quorum in
 	// Rename `xl.json` to all disks in parallel.
 	for index, disk := range disks {
 		if disk == nil {
-			mErrs[index] = errDiskNotFound
+			mErrs[index] = traceError(errDiskNotFound)
 			continue
 		}
 		wg.Add(1)
@@ -279,12 +242,12 @@ func commitXLMetadata(disks []StorageAPI, srcPrefix, dstPrefix string, quorum in
 		go func(index int, disk StorageAPI) {
 			defer wg.Done()
 			// Delete any dangling directories.
-			defer disk.DeleteFile(minioMetaBucket, srcPrefix)
+			defer disk.DeleteFile(srcBucket, srcPrefix)
 
 			// Renames `xl.json` from source prefix to destination prefix.
-			rErr := disk.RenameFile(minioMetaBucket, srcJSONFile, minioMetaBucket, dstJSONFile)
+			rErr := disk.RenameFile(srcBucket, srcJSONFile, dstBucket, dstJSONFile)
 			if rErr != nil {
-				mErrs[index] = rErr
+				mErrs[index] = traceError(rErr)
 				return
 			}
 			mErrs[index] = nil
@@ -296,15 +259,12 @@ func commitXLMetadata(disks []StorageAPI, srcPrefix, dstPrefix string, quorum in
 	// Do we have write Quorum?.
 	if !isDiskQuorum(mErrs, quorum) {
 		// Delete all `xl.json` successfully renamed.
-		deleteAllXLMetadata(disks, minioMetaBucket, dstPrefix, mErrs)
-		return errXLWriteQuorum
+		deleteAllXLMetadata(disks, dstBucket, dstPrefix, mErrs)
+		return traceError(errXLWriteQuorum)
 	}
 
-	// List of ignored errors.
-	ignoredErrs := []error{
-		errDiskNotFound,
-		errDiskAccessDenied,
-		errFaultyDisk,
+	if reducedErr := reduceWriteQuorumErrs(mErrs, objectOpIgnoredErrs, quorum); reducedErr != nil {
+		return reducedErr
 	}
-	return reduceErrs(mErrs, ignoredErrs)
+	return nil
 }

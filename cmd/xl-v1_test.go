@@ -19,80 +19,15 @@ package cmd
 import (
 	"os"
 	"path/filepath"
+	"reflect"
 	"testing"
+
+	"github.com/minio/minio/pkg/disk"
 )
-
-// Collection of disks verbatim used for tests.
-var disks = []string{
-	"/mnt/backend1",
-	"/mnt/backend2",
-	"/mnt/backend3",
-	"/mnt/backend4",
-	"/mnt/backend5",
-	"/mnt/backend6",
-	"/mnt/backend7",
-	"/mnt/backend8",
-	"/mnt/backend9",
-	"/mnt/backend10",
-	"/mnt/backend11",
-	"/mnt/backend12",
-	"/mnt/backend13",
-	"/mnt/backend14",
-	"/mnt/backend15",
-	"/mnt/backend16",
-}
-
-// Tests all the expected input disks for function checkSufficientDisks.
-func TestCheckSufficientDisks(t *testing.T) {
-	// List of test cases fo sufficient disk verification.
-	testCases := []struct {
-		disks       []string
-		expectedErr error
-	}{
-		// Even number of disks '6'.
-		{
-			disks[0:6],
-			nil,
-		},
-		// Even number of disks '12'.
-		{
-			disks[0:12],
-			nil,
-		},
-		// Even number of disks '16'.
-		{
-
-			disks[0:16],
-			nil,
-		},
-		// Larger than maximum number of disks > 16.
-		{
-			append(disks[0:16], "/mnt/unsupported"),
-			errXLMaxDisks,
-		},
-		// Lesser than minimum number of disks < 6.
-		{
-			disks[0:3],
-			errXLMinDisks,
-		},
-		// Odd number of disks, not divisible by '2'.
-		{
-			append(disks[0:10], disks[11]),
-			errXLNumDisks,
-		},
-	}
-
-	// Validates different variations of input disks.
-	for i, testCase := range testCases {
-		if checkSufficientDisks(testCase.disks) != testCase.expectedErr {
-			t.Errorf("Test %d expected to pass for disks %s", i+1, testCase.disks)
-		}
-	}
-}
 
 // TestStorageInfo - tests storage info.
 func TestStorageInfo(t *testing.T) {
-	objLayer, fsDirs, err := getXLObjectLayer()
+	objLayer, fsDirs, err := prepareXL()
 	if err != nil {
 		t.Fatalf("Unable to initialize 'XL' object layer.")
 	}
@@ -115,6 +50,80 @@ func TestStorageInfo(t *testing.T) {
 	if disks16Info.Total <= 0 {
 		t.Fatalf("Diskinfo total values should be greater 0")
 	}
+
+	endpoints, err := parseStorageEndpoints(fsDirs)
+	if err != nil {
+		t.Fatalf("Unexpected error %s", err)
+	}
+
+	storageDisks, err := initStorageDisks(endpoints)
+	if err != nil {
+		t.Fatal("Unexpected error: ", err)
+	}
+
+	objLayer, err = newXLObjects(storageDisks)
+	if err != nil {
+		t.Fatalf("Unable to initialize 'XL' object layer with ignored disks %s. error %s", fsDirs[:4], err)
+	}
+
+	// Get storage info first attempt.
+	disks16Info = objLayer.StorageInfo()
+
+	// This test assumes homogenity between all disks,
+	// i.e if we loose one disk the effective storage
+	// usage values is assumed to decrease. If we have
+	// heterogenous environment this is not true all the time.
+	if disks16Info.Free <= 0 {
+		t.Fatalf("Diskinfo total free values should be greater 0")
+	}
+	if disks16Info.Total <= 0 {
+		t.Fatalf("Diskinfo total values should be greater 0")
+	}
+}
+
+// Sort valid disks info.
+func TestSortingValidDisks(t *testing.T) {
+	testCases := []struct {
+		disksInfo      []disk.Info
+		validDisksInfo []disk.Info
+	}{
+		// One of the disks is offline.
+		{
+			disksInfo: []disk.Info{
+				{Total: 150, Free: 10},
+				{Total: 0, Free: 0},
+				{Total: 200, Free: 10},
+				{Total: 100, Free: 10},
+			},
+			validDisksInfo: []disk.Info{
+				{Total: 100, Free: 10},
+				{Total: 150, Free: 10},
+				{Total: 200, Free: 10},
+			},
+		},
+		// All disks are online.
+		{
+			disksInfo: []disk.Info{
+				{Total: 150, Free: 10},
+				{Total: 200, Free: 10},
+				{Total: 100, Free: 10},
+				{Total: 115, Free: 10},
+			},
+			validDisksInfo: []disk.Info{
+				{Total: 100, Free: 10},
+				{Total: 115, Free: 10},
+				{Total: 150, Free: 10},
+				{Total: 200, Free: 10},
+			},
+		},
+	}
+
+	for i, testCase := range testCases {
+		validDisksInfo := sortValidDisksInfo(testCase.disksInfo)
+		if !reflect.DeepEqual(validDisksInfo, testCase.validDisksInfo) {
+			t.Errorf("Test %d: Expected %#v, Got %#v", i+1, testCase.validDisksInfo, validDisksInfo)
+		}
+	}
 }
 
 // TestNewXL - tests initialization of all input disks
@@ -130,8 +139,39 @@ func TestNewXL(t *testing.T) {
 		erasureDisks = append(erasureDisks, disk)
 		defer removeAll(disk)
 	}
+
+	// No disks input.
+	_, err := newXLObjects(nil)
+	if err != errInvalidArgument {
+		t.Fatalf("Unable to initialize erasure, %s", err)
+	}
+
+	endpoints, err := parseStorageEndpoints(erasureDisks)
+	if err != nil {
+		t.Fatalf("Unable to initialize erasure, %s", err)
+	}
+
+	storageDisks, err := initStorageDisks(endpoints)
+	if err != nil {
+		t.Fatal("Unexpected error: ", err)
+	}
+
+	_, err = waitForFormatDisks(true, endpoints, nil)
+	if err != errInvalidArgument {
+		t.Fatalf("Expecting error, got %s", err)
+	}
+
+	_, err = waitForFormatDisks(true, nil, storageDisks)
+	if err != errInvalidArgument {
+		t.Fatalf("Expecting error, got %s", err)
+	}
+
 	// Initializes all erasure disks
-	_, err := newXLObjects(erasureDisks, nil)
+	formattedDisks, err := waitForFormatDisks(true, endpoints, storageDisks)
+	if err != nil {
+		t.Fatalf("Unable to format disks for erasure, %s", err)
+	}
+	_, err = newXLObjects(formattedDisks)
 	if err != nil {
 		t.Fatalf("Unable to initialize erasure, %s", err)
 	}

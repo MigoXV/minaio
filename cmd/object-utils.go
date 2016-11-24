@@ -17,9 +17,9 @@
 package cmd
 
 import (
-	"crypto/md5"
 	"encoding/hex"
 	"fmt"
+	"io"
 	"path"
 	"regexp"
 	"strings"
@@ -33,8 +33,10 @@ const (
 	minioMetaBucket = ".minio.sys"
 	// Multipart meta prefix.
 	mpartMetaPrefix = "multipart"
-	// Tmp meta prefix.
-	tmpMetaPrefix = "tmp"
+	// Minio Multipart meta prefix.
+	minioMetaMultipartBucket = minioMetaBucket + "/" + mpartMetaPrefix
+	// Minio Tmp meta prefix.
+	minioMetaTmpBucket = minioMetaBucket + "/tmp"
 )
 
 // validBucket regexp.
@@ -75,11 +77,8 @@ func IsValidBucketName(bucket string) bool {
 // Rejects strings with following characters.
 //
 // - Backslash ("\")
-// - Caret ("^")
-// - Grave accent / back tick ("`")
-// - Vertical bar / pipe ("|")
 //
-// Minio does not support object names with trailing "/".
+// additionally minio does not support object names with trailing "/".
 func IsValidObjectName(object string) bool {
 	if len(object) == 0 {
 		return false
@@ -103,7 +102,7 @@ func IsValidObjectPrefix(object string) bool {
 		return false
 	}
 	// Reject unsupported characters in object name.
-	if strings.ContainsAny(object, "`^|\\\"") {
+	if strings.ContainsAny(object, "\\") {
 		return false
 	}
 	return true
@@ -128,33 +127,27 @@ func pathJoin(elem ...string) string {
 	return path.Join(elem...) + trailingSlash
 }
 
-// getUUID() - get a unique uuid.
-func getUUID() (uuidStr string) {
-	for {
-		uuid, err := uuid.New()
-		if err != nil {
-			errorIf(err, "Unable to initialize uuid")
-			continue
-		}
-		uuidStr = uuid.String()
-		break
+// mustGetUUID - get a random UUID.
+func mustGetUUID() string {
+	uuid, err := uuid.New()
+	if err != nil {
+		panic(fmt.Sprintf("Random UUID generation failed. Error: %s", err))
 	}
-	return uuidStr
+
+	return uuid.String()
 }
 
 // Create an s3 compatible MD5sum for complete multipart transaction.
-func completeMultipartMD5(parts ...completePart) (string, error) {
+func getCompleteMultipartMD5(parts []completePart) (string, error) {
 	var finalMD5Bytes []byte
 	for _, part := range parts {
 		md5Bytes, err := hex.DecodeString(part.ETag)
 		if err != nil {
-			return "", err
+			return "", traceError(err)
 		}
 		finalMD5Bytes = append(finalMD5Bytes, md5Bytes...)
 	}
-	md5Hasher := md5.New()
-	md5Hasher.Write(finalMD5Bytes)
-	s3MD5 := fmt.Sprintf("%s-%d", hex.EncodeToString(md5Hasher.Sum(nil)), len(parts))
+	s3MD5 := fmt.Sprintf("%s-%d", getMD5Hash(finalMD5Bytes), len(parts))
 	return s3MD5, nil
 }
 
@@ -164,3 +157,27 @@ type byBucketName []BucketInfo
 func (d byBucketName) Len() int           { return len(d) }
 func (d byBucketName) Swap(i, j int)      { d[i], d[j] = d[j], d[i] }
 func (d byBucketName) Less(i, j int) bool { return d[i].Name < d[j].Name }
+
+// rangeReader returns a Reader that reads from r
+// but returns error after Max bytes read as errDataTooLarge.
+// but returns error if reader exits before reading Min bytes
+// errDataTooSmall.
+type rangeReader struct {
+	Reader io.Reader // underlying reader
+	Min    int64     // min bytes remaining
+	Max    int64     // max bytes remaining
+}
+
+func (l *rangeReader) Read(p []byte) (n int, err error) {
+	n, err = l.Reader.Read(p)
+	l.Max -= int64(n)
+	l.Min -= int64(n)
+	if l.Max < 0 {
+		// If more data is available than what is expected we return error.
+		return 0, errDataTooLarge
+	}
+	if err == io.EOF && l.Min > 0 {
+		return 0, errDataTooSmall
+	}
+	return
+}

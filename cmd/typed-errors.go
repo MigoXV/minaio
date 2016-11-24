@@ -18,17 +18,6 @@ package cmd
 
 import "errors"
 
-// errCode represents the return status of shutdown functions
-type errCode int
-
-const (
-	exitFailure errCode = -1
-	exitSuccess errCode = 0
-)
-
-// errSyslogNotSupported - this message is only meaningful on windows
-var errSyslogNotSupported = errors.New("Syslog logger not supported on windows")
-
 // errInvalidArgument means that input argument is invalid.
 var errInvalidArgument = errors.New("Invalid arguments specified")
 
@@ -39,7 +28,22 @@ var errSignatureMismatch = errors.New("Signature does not match")
 var errInvalidToken = errors.New("Invalid token")
 
 // If x-amz-content-sha256 header value mismatches with what we calculate.
-var errContentSHA256Mismatch = errors.New("sha256 mismatch")
+var errContentSHA256Mismatch = errors.New("Content checksum SHA256 mismatch")
 
 // used when we deal with data larger than expected
-var errSizeUnexpected = errors.New("data size larger than expected")
+var errSizeUnexpected = errors.New("Data size larger than expected")
+
+// When upload object size is greater than 5G in a single PUT/POST operation.
+var errDataTooLarge = errors.New("Object size larger than allowed limit")
+
+// When upload object size is less than what was expected.
+var errDataTooSmall = errors.New("Object size smaller than expected")
+
+// errServerNotInitialized - server not initialized.
+var errServerNotInitialized = errors.New("Server not initialized, please try again")
+
+// errServerVersionMismatch - server versions do not match.
+var errServerVersionMismatch = errors.New("Server versions do not match")
+
+// errServerTimeMismatch - server times are too far apart.
+var errServerTimeMismatch = errors.New("Server times are too far apart")

@@ -17,24 +17,40 @@
 package cmd
 
 import (
-	"path/filepath"
+	"net"
+	"net/url"
+	"runtime"
 	"strings"
 	"sync"
+
+	humanize "github.com/dustin/go-humanize"
 )
 
 const (
 	// Block size used for all internal operations version 1.
-	blockSizeV1 = 10 * 1024 * 1024 // 10MiB.
+	blockSizeV1 = 10 * humanize.MiByte
 
 	// Staging buffer read size for all internal operations version 1.
-	readSizeV1 = 128 * 1024 // 128KiB.
+	readSizeV1 = 1 * humanize.MiByte
 
 	// Buckets meta prefix.
 	bucketMetaPrefix = "buckets"
 )
 
+// Global object layer mutex, used for safely updating object layer.
+var globalObjLayerMutex *sync.Mutex
+
+// Global object layer, only accessed by newObjectLayerFn().
+var globalObjectAPI ObjectLayer
+
+func init() {
+	// Initialize this once per server initialization.
+	globalObjLayerMutex = &sync.Mutex{}
+}
+
 // isErrIgnored should we ignore this error?, takes a list of errors which can be ignored.
 func isErrIgnored(err error, ignoredErrs []error) bool {
+	err = errorCause(err)
 	for _, ignoredErr := range ignoredErrs {
 		if ignoredErr == err {
 			return true
@@ -43,24 +59,148 @@ func isErrIgnored(err error, ignoredErrs []error) bool {
 	return false
 }
 
-// House keeping code needed for FS.
-func fsHouseKeeping(storageDisk StorageAPI) error {
-	// Cleanup all temp entries upon start.
-	err := cleanupDir(storageDisk, minioMetaBucket, tmpMetaPrefix)
-	if err != nil {
-		return toObjectErr(err, minioMetaBucket, tmpMetaPrefix)
+// House keeping code for FS/XL and distributed Minio setup.
+func houseKeeping(storageDisks []StorageAPI) error {
+	var wg = &sync.WaitGroup{}
+
+	// Initialize errs to collect errors inside go-routine.
+	var errs = make([]error, len(storageDisks))
+
+	// Initialize all disks in parallel.
+	for index, disk := range storageDisks {
+		if disk == nil {
+			continue
+		}
+		if _, ok := disk.(*networkStorage); ok {
+			// Skip remote disks.
+			continue
+		}
+		wg.Add(1)
+		go func(index int, disk StorageAPI) {
+			// Indicate this wait group is done.
+			defer wg.Done()
+
+			// Cleanup all temp entries upon start.
+			err := cleanupDir(disk, minioMetaTmpBucket, "")
+			if err != nil {
+				switch errorCause(err) {
+				case errDiskNotFound, errVolumeNotFound, errFileNotFound:
+				default:
+					errs[index] = err
+				}
+			}
+		}(index, disk)
 	}
+
+	// Wait for all cleanup to finish.
+	wg.Wait()
+
+	// Return upon first error.
+	for _, err := range errs {
+		if err == nil {
+			continue
+		}
+		return toObjectErr(err, minioMetaTmpBucket, "*")
+	}
+
+	// Return success here.
 	return nil
 }
 
-// Depending on the disk type network or local, initialize storage API.
-func newStorageAPI(disk string) (storage StorageAPI, err error) {
-	if !strings.ContainsRune(disk, ':') || filepath.VolumeName(disk) != "" {
-		// Initialize filesystem storage API.
-		return newPosix(disk)
+// Check if a network path is local to this node.
+func isLocalStorage(ep *url.URL) bool {
+	if ep.Host == "" {
+		return true
 	}
-	// Initialize rpc client storage API.
-	return newRPCClient(disk)
+	if globalMinioHost != "" && globalMinioPort != "" {
+		// if --address host:port was specified for distXL we short
+		// circuit only the endPoint that matches host:port
+		if net.JoinHostPort(globalMinioHost, globalMinioPort) == ep.Host {
+			return true
+		}
+		return false
+	}
+	// Split host to extract host information.
+	host, _, err := net.SplitHostPort(ep.Host)
+	if err != nil {
+		errorIf(err, "Cannot split host port")
+		return false
+	}
+	// Resolve host to address to check if the IP is loopback.
+	// If address resolution fails, assume it's a non-local host.
+	addrs, err := net.LookupHost(host)
+	if err != nil {
+		errorIf(err, "Failed to lookup host")
+		return false
+	}
+	for _, addr := range addrs {
+		if ip := net.ParseIP(addr); ip.IsLoopback() {
+			return true
+		}
+	}
+	iaddrs, err := net.InterfaceAddrs()
+	if err != nil {
+		errorIf(err, "Unable to list interface addresses")
+		return false
+	}
+	for _, addr := range addrs {
+		for _, iaddr := range iaddrs {
+			ip, _, err := net.ParseCIDR(iaddr.String())
+			if err != nil {
+				errorIf(err, "Unable to parse CIDR")
+				return false
+			}
+			if ip.String() == addr {
+				return true
+			}
+
+		}
+	}
+	return false
+}
+
+// Fetch the path component from *url.URL*.
+func getPath(ep *url.URL) string {
+	if ep == nil {
+		return ""
+	}
+	var diskPath string
+	// For windows ep.Path is usually empty
+	if runtime.GOOS == "windows" {
+		switch ep.Scheme {
+		case "":
+			// Eg. "minio server .\export"
+			diskPath = ep.Path
+		case "http", "https":
+			// For full URLs windows drive is part of URL path.
+			// Eg: http://ip:port/C:\mydrive
+			// For windows trim off the preceding "/".
+			diskPath = ep.Path[1:]
+		default:
+			// For the rest url splits drive letter into
+			// Scheme contruct the disk path back.
+			diskPath = ep.Scheme + ":" + ep.Opaque
+		}
+	} else {
+		// For other operating systems ep.Path is non empty.
+		diskPath = ep.Path
+	}
+	return diskPath
+}
+
+// Depending on the disk type network or local, initialize storage API.
+func newStorageAPI(ep *url.URL) (storage StorageAPI, err error) {
+	if isLocalStorage(ep) {
+		return newPosix(getPath(ep))
+	}
+	return newStorageRPC(ep)
+}
+
+var initMetaVolIgnoredErrs = []error{
+	errVolumeExists,
+	errDiskNotFound,
+	errFaultyDisk,
+	errFaultyRemoteDisk,
 }
 
 // Initializes meta volume on all input storage disks.
@@ -84,15 +224,27 @@ func initMetaVolume(storageDisks []StorageAPI) error {
 			// Indicate this wait group is done.
 			defer wg.Done()
 
-			// Attempt to create `.minio`.
+			// Attempt to create `.minio.sys`.
 			err := disk.MakeVol(minioMetaBucket)
 			if err != nil {
-				switch err {
-				// Ignored errors.
-				case errVolumeExists, errDiskNotFound, errFaultyDisk:
-				default:
+				if !isErrIgnored(err, initMetaVolIgnoredErrs) {
 					errs[index] = err
 				}
+				return
+			}
+			err = disk.MakeVol(minioMetaTmpBucket)
+			if err != nil {
+				if !isErrIgnored(err, initMetaVolIgnoredErrs) {
+					errs[index] = err
+				}
+				return
+			}
+			err = disk.MakeVol(minioMetaMultipartBucket)
+			if err != nil {
+				if !isErrIgnored(err, initMetaVolIgnoredErrs) {
+					errs[index] = err
+				}
+				return
 			}
 		}(index, disk)
 	}
@@ -112,49 +264,6 @@ func initMetaVolume(storageDisks []StorageAPI) error {
 	return nil
 }
 
-// House keeping code needed for XL.
-func xlHouseKeeping(storageDisks []StorageAPI) error {
-	// This happens for the first time, but keep this here since this
-	// is the only place where it can be made expensive optimizing all
-	// other calls. Create metavolume.
-	var wg = &sync.WaitGroup{}
-
-	// Initialize errs to collect errors inside go-routine.
-	var errs = make([]error, len(storageDisks))
-
-	// Initialize all disks in parallel.
-	for index, disk := range storageDisks {
-		if disk == nil {
-			continue
-		}
-		wg.Add(1)
-		go func(index int, disk StorageAPI) {
-			// Indicate this wait group is done.
-			defer wg.Done()
-
-			// Cleanup all temp entries upon start.
-			err := cleanupDir(disk, minioMetaBucket, tmpMetaPrefix)
-			if err != nil {
-				errs[index] = err
-			}
-		}(index, disk)
-	}
-
-	// Wait for all cleanup to finish.
-	wg.Wait()
-
-	// Return upon first error.
-	for _, err := range errs {
-		if err == nil {
-			continue
-		}
-		return toObjectErr(err, minioMetaBucket, tmpMetaPrefix)
-	}
-
-	// Return success here.
-	return nil
-}
-
 // Cleanup a directory recursively.
 func cleanupDir(storage StorageAPI, volume, dirPath string) error {
 	var delFunc func(string) error
@@ -162,7 +271,7 @@ func cleanupDir(storage StorageAPI, volume, dirPath string) error {
 	delFunc = func(entryPath string) error {
 		if !strings.HasSuffix(entryPath, slashSeparator) {
 			// Delete the file entry.
-			return storage.DeleteFile(volume, entryPath)
+			return traceError(storage.DeleteFile(volume, entryPath))
 		}
 
 		// If it's a directory, list and call delFunc() for each entry.
@@ -171,7 +280,7 @@ func cleanupDir(storage StorageAPI, volume, dirPath string) error {
 		if err == errFileNotFound {
 			return nil
 		} else if err != nil { // For any other errors fail.
-			return err
+			return traceError(err)
 		} // else on success..
 
 		// Recurse and delete all other entries.
@@ -184,4 +293,16 @@ func cleanupDir(storage StorageAPI, volume, dirPath string) error {
 	}
 	err := delFunc(retainSlash(pathJoin(dirPath)))
 	return err
+}
+
+// Checks whether bucket exists.
+func isBucketExist(bucket string, obj ObjectLayer) error {
+	if !IsValidBucketName(bucket) {
+		return BucketNameInvalid{Bucket: bucket}
+	}
+	_, err := obj.GetBucketInfo(bucket)
+	if err != nil {
+		return BucketNotFound{Bucket: bucket}
+	}
+	return nil
 }
