@@ -16,26 +16,54 @@
 
 package cmd
 
+import (
+	"sync"
+
+	"github.com/minio/minio/pkg/disk"
+)
+
 // naughtyDisk wraps a POSIX disk and returns programmed errors
 // specified by the developer. The purpose is to simulate errors
-// that are hard to simulate in practise like DiskNotFound.
+// that are hard to simulate in practice like DiskNotFound.
 // Programmed errors are stored in errors field.
 type naughtyDisk struct {
 	// The real disk
-	disk *posix
+	disk *retryStorage
 	// Programmed errors: API call number => error to return
 	errors map[int]error
 	// The error to return when no error value is programmed
 	defaultErr error
 	// The current API call number
 	callNR int
+	// Data protection
+	mu sync.Mutex
 }
 
-func newNaughtyDisk(d *posix, errs map[int]error, defaultErr error) *naughtyDisk {
+func newNaughtyDisk(d *retryStorage, errs map[int]error, defaultErr error) *naughtyDisk {
 	return &naughtyDisk{disk: d, errors: errs, defaultErr: defaultErr}
 }
 
+func (d *naughtyDisk) String() string {
+	return d.disk.String()
+}
+
+func (d *naughtyDisk) Init() (err error) {
+	if err = d.calcError(); err != nil {
+		return err
+	}
+	return d.disk.Init()
+}
+
+func (d *naughtyDisk) Close() (err error) {
+	if err = d.calcError(); err != nil {
+		return err
+	}
+	return d.disk.Close()
+}
+
 func (d *naughtyDisk) calcError() (err error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
 	d.callNR++
 	if err, ok := d.errors[d.callNR]; ok {
 		return err
@@ -44,6 +72,13 @@ func (d *naughtyDisk) calcError() (err error) {
 		return d.defaultErr
 	}
 	return nil
+}
+
+func (d *naughtyDisk) DiskInfo() (info disk.Info, err error) {
+	if err := d.calcError(); err != nil {
+		return info, err
+	}
+	return d.disk.DiskInfo()
 }
 
 func (d *naughtyDisk) MakeVol(volume string) (err error) {
@@ -85,6 +120,13 @@ func (d *naughtyDisk) ReadFile(volume string, path string, offset int64, buf []b
 		return 0, err
 	}
 	return d.disk.ReadFile(volume, path, offset, buf)
+}
+
+func (d *naughtyDisk) PrepareFile(volume, path string, length int64) error {
+	if err := d.calcError(); err != nil {
+		return err
+	}
+	return d.disk.PrepareFile(volume, path, length)
 }
 
 func (d *naughtyDisk) AppendFile(volume, path string, buf []byte) error {

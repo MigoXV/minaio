@@ -19,15 +19,15 @@ package cmd
 import (
 	"encoding/base64"
 	"encoding/xml"
-	"errors"
+	"fmt"
 	"io"
 	"net/http"
-	"os"
-	"os/exec"
+	"net/url"
 	"strings"
-	"sync"
-	"syscall"
 
+	"encoding/json"
+
+	humanize "github.com/dustin/go-humanize"
 	"github.com/pkg/profile"
 )
 
@@ -41,6 +41,56 @@ func cloneHeader(h http.Header) http.Header {
 
 	}
 	return h2
+}
+
+// checkDuplicates - function to validate if there are duplicates in a slice of strings.
+func checkDuplicateStrings(list []string) error {
+	// Empty lists are not allowed.
+	if len(list) == 0 {
+		return errInvalidArgument
+	}
+	// Empty keys are not allowed.
+	for _, key := range list {
+		if key == "" {
+			return errInvalidArgument
+		}
+	}
+	listMaps := make(map[string]int)
+	// Navigate through each configs and count the entries.
+	for _, key := range list {
+		listMaps[key]++
+	}
+	// Validate if there are any duplicate counts.
+	for key, count := range listMaps {
+		if count != 1 {
+			return fmt.Errorf("Duplicate key: \"%s\" found of count: \"%d\"", key, count)
+		}
+	}
+	// No duplicates.
+	return nil
+}
+
+// checkDuplicates - function to validate if there are duplicates in a slice of endPoints.
+func checkDuplicateEndpoints(endpoints []*url.URL) error {
+	var strs []string
+	for _, ep := range endpoints {
+		strs = append(strs, ep.String())
+	}
+	return checkDuplicateStrings(strs)
+}
+
+// Find local node through the command line arguments. Returns in `host:port` format.
+func getLocalAddress(srvCmdConfig serverCmdConfig) string {
+	if !globalIsDistXL {
+		return srvCmdConfig.serverAddr
+	}
+	for _, ep := range srvCmdConfig.endpoints {
+		// Validates if remote endpoint is local.
+		if isLocalStorage(ep) {
+			return ep.Host
+		}
+	}
+	return ""
 }
 
 // xmlDecoder provide decoded value in xml.
@@ -63,9 +113,9 @@ func checkValidMD5(md5 string) ([]byte, error) {
 /// http://docs.aws.amazon.com/AmazonS3/latest/dev/UploadingObjects.html
 const (
 	// maximum object size per PUT request is 5GiB
-	maxObjectSize = 1024 * 1024 * 1024 * 5
-	// minimum Part size for multipart upload is 5MB
-	minPartSize = 1024 * 1024 * 5
+	maxObjectSize = 5 * humanize.GiByte
+	// minimum Part size for multipart upload is 5MiB
+	minPartSize = 5 * humanize.MiByte
 	// maximum Part ID for multipart upload is 10000 (Acceptable values range from 1 to 10000 inclusive)
 	maxPartID = 10000
 )
@@ -94,183 +144,64 @@ func contains(stringList []string, element string) bool {
 	return false
 }
 
-// Represents a type of an exit func which will be invoked upon shutdown signal.
-type onExitFunc func(code int)
-
-// Represents a type for all the the callback functions invoked upon shutdown signal.
-type cleanupOnExitFunc func() errCode
-
-// Represents a collection of various callbacks executed upon exit signals.
-type shutdownCallbacks struct {
-	// Protect callbacks list from a concurrent access
-	*sync.RWMutex
-	// genericCallbacks - is the list of function callbacks executed one by one
-	// when a shutdown starts. A callback returns 0 for success and 1 for failure.
-	// Failure is considered an emergency error that needs an immediate exit
-	genericCallbacks []cleanupOnExitFunc
-	// objectLayerCallbacks - contains the list of function callbacks that
-	// need to be invoked when a shutdown starts. These callbacks will be called before
-	// the general callback shutdowns
-	objectLayerCallbacks []cleanupOnExitFunc
-}
-
-// globalShutdownCBs stores regular and object storages callbacks
-var globalShutdownCBs *shutdownCallbacks
-
-func (s shutdownCallbacks) GetObjectLayerCBs() []cleanupOnExitFunc {
-	s.RLock()
-	defer s.RUnlock()
-	return s.objectLayerCallbacks
-}
-
-func (s shutdownCallbacks) GetGenericCBs() []cleanupOnExitFunc {
-	s.RLock()
-	defer s.RUnlock()
-	return s.genericCallbacks
-}
-
-func (s *shutdownCallbacks) AddObjectLayerCB(callback cleanupOnExitFunc) error {
-	s.Lock()
-	defer s.Unlock()
-	if callback == nil {
-		return errInvalidArgument
+// Contains endpoint returns true if endpoint found in the list of input endpoints.
+func containsEndpoint(endpoints []*url.URL, endpoint *url.URL) bool {
+	for _, ep := range endpoints {
+		if *ep == *endpoint {
+			return true
+		}
 	}
-	s.objectLayerCallbacks = append(s.objectLayerCallbacks, callback)
-	return nil
+	return false
 }
 
-func (s *shutdownCallbacks) AddGenericCB(callback cleanupOnExitFunc) error {
-	s.Lock()
-	defer s.Unlock()
-	if callback == nil {
-		return errInvalidArgument
+// urlPathSplit - split url path into bucket and object components.
+func urlPathSplit(urlPath string) (bucketName, prefixName string) {
+	if urlPath == "" {
+		return urlPath, ""
 	}
-	s.genericCallbacks = append(s.genericCallbacks, callback)
-	return nil
+	urlPath = strings.TrimPrefix(urlPath, "/")
+	i := strings.Index(urlPath, "/")
+	if i != -1 {
+		return urlPath[:i], urlPath[i+1:]
+	}
+	return urlPath, ""
 }
-
-// Initialize graceful shutdown mechanism.
-func initGracefulShutdown(onExitFn onExitFunc) error {
-	// Validate exit func.
-	if onExitFn == nil {
-		return errInvalidArgument
-	}
-	globalShutdownCBs = &shutdownCallbacks{
-		RWMutex: &sync.RWMutex{},
-	}
-	// Return start monitor shutdown signal.
-	return startMonitorShutdownSignal(onExitFn)
-}
-
-type shutdownSignal int
-
-const (
-	shutdownHalt = iota
-	shutdownRestart
-)
 
 // Starts a profiler returns nil if profiler is not enabled, caller needs to handle this.
 func startProfiler(profiler string) interface {
 	Stop()
 } {
-	// Set ``MINIO_PROFILE_DIR`` to the directory where profiling information should be persisted
-	profileDir := os.Getenv("MINIO_PROFILE_DIR")
-	// Enable profiler if ``MINIO_PROFILER`` is set. Supported options are [cpu, mem, block].
+	// Enable profiler if ``_MINIO_PROFILER`` is set. Supported options are [cpu, mem, block].
 	switch profiler {
 	case "cpu":
-		return profile.Start(profile.CPUProfile, profile.NoShutdownHook, profile.ProfilePath(profileDir))
+		return profile.Start(profile.CPUProfile, profile.NoShutdownHook)
 	case "mem":
-		return profile.Start(profile.MemProfile, profile.NoShutdownHook, profile.ProfilePath(profileDir))
+		return profile.Start(profile.MemProfile, profile.NoShutdownHook)
 	case "block":
-		return profile.Start(profile.BlockProfile, profile.NoShutdownHook, profile.ProfilePath(profileDir))
+		return profile.Start(profile.BlockProfile, profile.NoShutdownHook)
 	default:
 		return nil
 	}
 }
 
-// Global shutdown signal channel.
-var globalShutdownSignalCh = make(chan shutdownSignal, 1)
-
-// Global profiler to be used by shutdown go-routine.
+// Global profiler to be used by service go-routine.
 var globalProfiler interface {
 	Stop()
 }
 
-// Start to monitor shutdownSignal to execute shutdown callbacks
-func startMonitorShutdownSignal(onExitFn onExitFunc) error {
-	// Validate exit func.
-	if onExitFn == nil {
-		return errInvalidArgument
+// dump the request into a string in JSON format.
+func dumpRequest(r *http.Request) string {
+	header := cloneHeader(r.Header)
+	header.Set("Host", r.Host)
+	req := struct {
+		Method string      `json:"method"`
+		Path   string      `json:"path"`
+		Query  string      `json:"query"`
+		Header http.Header `json:"header"`
+	}{r.Method, r.URL.Path, r.URL.RawQuery, header}
+	jsonBytes, err := json.Marshal(req)
+	if err != nil {
+		return "<error dumping request>"
 	}
-
-	// Start listening on shutdown signal.
-	go func() {
-		defer close(globalShutdownSignalCh)
-
-		// Monitor signals.
-		trapCh := signalTrap(os.Interrupt, syscall.SIGTERM)
-		for {
-			select {
-			case <-trapCh:
-				// Initiate graceful shutdown.
-				globalShutdownSignalCh <- shutdownHalt
-			case signal := <-globalShutdownSignalCh:
-				// Call all object storage shutdown callbacks and exit for emergency
-				for _, callback := range globalShutdownCBs.GetObjectLayerCBs() {
-					exitCode := callback()
-					if exitCode != exitSuccess {
-						// If global profiler is set stop before we exit.
-						if globalProfiler != nil {
-							globalProfiler.Stop()
-						}
-						onExitFn(int(exitCode))
-					}
-
-				}
-				// Call all callbacks and exit for emergency
-				for _, callback := range globalShutdownCBs.GetGenericCBs() {
-					exitCode := callback()
-					if exitCode != exitSuccess {
-						// If global profiler is set stop before we exit.
-						if globalProfiler != nil {
-							globalProfiler.Stop()
-						}
-						onExitFn(int(exitCode))
-					}
-				}
-				// All shutdown callbacks ensure that the server is safely terminated
-				// and any concurrent process could be started again
-				if signal == shutdownRestart {
-					path := os.Args[0]
-					cmdArgs := os.Args[1:]
-					cmd := exec.Command(path, cmdArgs...)
-					cmd.Stdout = os.Stdout
-					cmd.Stderr = os.Stderr
-
-					err := cmd.Start()
-					if err != nil {
-						errorIf(errors.New("Unable to reboot."), err.Error())
-					}
-
-					// If global profiler is set stop before we exit.
-					if globalProfiler != nil {
-						globalProfiler.Stop()
-					}
-
-					// Successfully forked.
-					onExitFn(int(exitSuccess))
-				}
-
-				// If global profiler is set stop before we exit.
-				if globalProfiler != nil {
-					globalProfiler.Stop()
-				}
-
-				// Exit as success if no errors.
-				onExitFn(int(exitSuccess))
-			}
-		}
-	}()
-	// Successfully started routine.
-	return nil
+	return string(jsonBytes)
 }

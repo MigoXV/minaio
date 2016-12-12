@@ -18,7 +18,6 @@ package cmd
 
 import (
 	"bytes"
-	"errors"
 	"io"
 	"io/ioutil"
 	"os"
@@ -26,25 +25,28 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 
+	humanize "github.com/dustin/go-humanize"
 	"github.com/minio/minio/pkg/disk"
 )
 
 const (
-	fsMinSpacePercent = 5
+	fsMinFreeSpace    = 1 * humanize.GiByte // Min 1GiB free space.
+	fsMinFreeInodes   = 10000               // Min 10000.
 	maxAllowedIOError = 5
 )
 
 // posix - implements StorageAPI interface.
 type posix struct {
-	ioErrCount  int32 // ref: https://golang.org/pkg/sync/atomic/#pkg-note-BUG
-	diskPath    string
-	minFreeDisk int64
+	ioErrCount    int32 // ref: https://golang.org/pkg/sync/atomic/#pkg-note-BUG
+	diskPath      string
+	minFreeSpace  int64
+	minFreeInodes int64
+	pool          sync.Pool
 }
-
-var errFaultyDisk = errors.New("Faulty disk")
 
 // checkPathLength - returns error if given path name length more than 255
 func checkPathLength(pathName string) error {
@@ -52,6 +54,9 @@ func checkPathLength(pathName string) error {
 	if runtime.GOOS == "darwin" && len(pathName) > 1016 {
 		return errFileNameTooLong
 	}
+
+	// Convert any '\' to '/'.
+	pathName = filepath.ToSlash(pathName)
 
 	// Check each path segment length is > 255
 	for len(pathName) > 0 && pathName != "." && pathName != "/" {
@@ -70,50 +75,67 @@ func checkPathLength(pathName string) error {
 func isDirEmpty(dirname string) bool {
 	f, err := os.Open(dirname)
 	if err != nil {
-		errorIf(err, "Unable to access directory.")
+		errorIf(func() error {
+			if !os.IsNotExist(err) {
+				return err
+			}
+			return nil
+		}(), "Unable to access directory.")
 		return false
 	}
 	defer f.Close()
 	// List one entry.
 	_, err = f.Readdirnames(1)
-	if err != nil {
-		if err == io.EOF {
-			// Returns true if we have reached EOF, directory is indeed empty.
-			return true
-		}
-		errorIf(err, "Unable to list directory.")
+	if err != io.EOF {
+		errorIf(func() error {
+			if !os.IsNotExist(err) {
+				return err
+			}
+			return nil
+		}(), "Unable to list directory.")
 		return false
 	}
-	// Directory is not empty.
-	return false
+	// Returns true if we have reached EOF, directory is indeed empty.
+	return true
 }
 
 // Initialize a new storage disk.
-func newPosix(diskPath string) (StorageAPI, error) {
-	if diskPath == "" {
+func newPosix(path string) (StorageAPI, error) {
+	if path == "" {
 		return nil, errInvalidArgument
 	}
-	var err error
 	// Disallow relative paths, figure out absolute paths.
-	diskPath, err = filepath.Abs(diskPath)
+	diskPath, err := filepath.Abs(path)
 	if err != nil {
 		return nil, err
 	}
 	fs := &posix{
-		diskPath:    diskPath,
-		minFreeDisk: fsMinSpacePercent, // Minimum 5% disk should be free.
+		diskPath:      diskPath,
+		minFreeSpace:  fsMinFreeSpace,
+		minFreeInodes: fsMinFreeInodes,
+		// 1MiB buffer pool for posix internal operations.
+		pool: sync.Pool{
+			New: func() interface{} {
+				b := make([]byte, readSizeV1)
+				return &b
+			},
+		},
 	}
-	st, err := os.Stat(preparePath(diskPath))
-	if err != nil {
-		if os.IsNotExist(err) {
-			// Disk not found create it.
-			err = os.MkdirAll(diskPath, 0777)
-			return fs, err
+	fi, err := os.Stat(preparePath(diskPath))
+	if err == nil {
+		if !fi.IsDir() {
+			return nil, syscall.ENOTDIR
 		}
-		return fs, err
 	}
-	if !st.IsDir() {
-		return fs, syscall.ENOTDIR
+	if os.IsNotExist(err) {
+		// Disk not found create it.
+		err = os.MkdirAll(preparePath(diskPath), 0777)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if err = fs.checkDiskFree(); err != nil {
+		return nil, err
 	}
 	return fs, nil
 }
@@ -132,16 +154,22 @@ func getDiskInfo(diskPath string) (di disk.Info, err error) {
 }
 
 // checkDiskFree verifies if disk path has sufficient minimum free disk space and files.
-func checkDiskFree(diskPath string, minFreeDisk int64) (err error) {
-	di, err := getDiskInfo(diskPath)
+func (s *posix) checkDiskFree() (err error) {
+	// We don't validate disk space or inode utilization on windows.
+	// Each windows calls to 'GetVolumeInformationW' takes around 3-5seconds.
+	if runtime.GOOS == "windows" {
+		return nil
+	}
+
+	var di disk.Info
+	di, err = getDiskInfo(preparePath(s.diskPath))
 	if err != nil {
 		return err
 	}
 
-	// Remove 5% from total space for cumulative disk
-	// space used for journalling, inodes etc.
-	availableDiskSpace := (float64(di.Free) / (float64(di.Total) - (0.05 * float64(di.Total)))) * 100
-	if int64(availableDiskSpace) <= minFreeDisk {
+	// Remove 5% from free space for cumulative disk space used for journalling, inodes etc.
+	availableDiskSpace := float64(di.Free) * 0.95
+	if int64(availableDiskSpace) <= s.minFreeSpace {
 		return errDiskFull
 	}
 
@@ -150,14 +178,35 @@ func checkDiskFree(diskPath string, minFreeDisk int64) (err error) {
 	// Allow for the available disk to be separately validate and we will validate inodes only if
 	// total inodes are provided by the underlying filesystem.
 	if di.Files != 0 {
-		availableFiles := (float64(di.Ffree) / (float64(di.Files) - (0.05 * float64(di.Files)))) * 100
-		if int64(availableFiles) <= minFreeDisk {
+		availableFiles := int64(di.Ffree)
+		if availableFiles <= s.minFreeInodes {
 			return errDiskFull
 		}
 	}
 
 	// Success.
 	return nil
+}
+
+// Implements stringer compatible interface.
+func (s *posix) String() string {
+	return s.diskPath
+}
+
+// Init - this is a dummy call.
+func (s *posix) Init() error {
+	return nil
+}
+
+// Close - this is a dummy call.
+func (s *posix) Close() error {
+	return nil
+}
+
+// DiskInfo provides current information about disk space usage,
+// total free inodes and underlying filesystem.
+func (s *posix) DiskInfo() (info disk.Info, err error) {
+	return getDiskInfo(preparePath(s.diskPath))
 }
 
 // getVolDir - will convert incoming volume names to
@@ -172,6 +221,20 @@ func (s *posix) getVolDir(volume string) (string, error) {
 	return volumeDir, nil
 }
 
+// checkDiskFound - validates if disk is available,
+// returns errDiskNotFound if not found.
+func (s *posix) checkDiskFound() (err error) {
+	_, err = os.Stat(preparePath(s.diskPath))
+	if err != nil {
+		if os.IsNotExist(err) {
+			return errDiskNotFound
+		} else if isSysErrTooLong(err) {
+			return errFileNameTooLong
+		}
+	}
+	return err
+}
+
 // Make a volume entry.
 func (s *posix) MakeVol(volume string) (err error) {
 	defer func() {
@@ -184,8 +247,7 @@ func (s *posix) MakeVol(volume string) (err error) {
 		return errFaultyDisk
 	}
 
-	// Validate if disk is free.
-	if err = checkDiskFree(s.diskPath, s.minFreeDisk); err != nil {
+	if err = s.checkDiskFound(); err != nil {
 		return err
 	}
 
@@ -219,7 +281,11 @@ func (s *posix) ListVols() (volsInfo []VolInfo, err error) {
 		return nil, errFaultyDisk
 	}
 
-	volsInfo, err = listVols(s.diskPath)
+	if err = s.checkDiskFound(); err != nil {
+		return nil, err
+	}
+
+	volsInfo, err = listVols(preparePath(s.diskPath))
 	if err != nil {
 		return nil, err
 	}
@@ -279,8 +345,7 @@ func (s *posix) StatVol(volume string) (volInfo VolInfo, err error) {
 		return VolInfo{}, errFaultyDisk
 	}
 
-	// Check disk availability.
-	if _, err = getDiskInfo(s.diskPath); err != nil {
+	if err = s.checkDiskFound(); err != nil {
 		return VolInfo{}, err
 	}
 
@@ -319,8 +384,7 @@ func (s *posix) DeleteVol(volume string) (err error) {
 		return errFaultyDisk
 	}
 
-	// Check disk availability.
-	if _, err = getDiskInfo(s.diskPath); err != nil {
+	if err = s.checkDiskFound(); err != nil {
 		return err
 	}
 
@@ -333,12 +397,7 @@ func (s *posix) DeleteVol(volume string) (err error) {
 	if err != nil {
 		if os.IsNotExist(err) {
 			return errVolumeNotFound
-		} else if strings.Contains(err.Error(), "directory is not empty") {
-			// On windows the string is slightly different, handle it here.
-			return errVolumeNotEmpty
-		} else if strings.Contains(err.Error(), "directory not empty") {
-			// Hopefully for all other operating systems, this is
-			// assumed to be consistent.
+		} else if isSysErrNotEmpty(err) {
 			return errVolumeNotEmpty
 		}
 		return err
@@ -359,8 +418,7 @@ func (s *posix) ListDir(volume, dirPath string) (entries []string, err error) {
 		return nil, errFaultyDisk
 	}
 
-	// Check disk availability.
-	if _, err = getDiskInfo(s.diskPath); err != nil {
+	if err = s.checkDiskFound(); err != nil {
 		return nil, err
 	}
 
@@ -397,8 +455,7 @@ func (s *posix) ReadAll(volume, path string) (buf []byte, err error) {
 		return nil, errFaultyDisk
 	}
 
-	// Check disk availability.
-	if _, err = getDiskInfo(s.diskPath); err != nil {
+	if err = s.checkDiskFound(); err != nil {
 		return nil, err
 	}
 
@@ -417,7 +474,7 @@ func (s *posix) ReadAll(volume, path string) (buf []byte, err error) {
 
 	// Validate file path length, before reading.
 	filePath := pathJoin(volumeDir, path)
-	if err = checkPathLength(filePath); err != nil {
+	if err = checkPathLength(preparePath(filePath)); err != nil {
 		return nil, err
 	}
 
@@ -433,7 +490,7 @@ func (s *posix) ReadAll(volume, path string) (buf []byte, err error) {
 			case syscall.ENOTDIR, syscall.EISDIR:
 				return nil, errFileNotFound
 			default:
-				if strings.Contains(pathErr.Err.Error(), "The handle is invalid") {
+				if isSysErrHandleInvalid(pathErr.Err) {
 					// This case is special and needs to be handled for windows.
 					return nil, errFileNotFound
 				}
@@ -448,8 +505,11 @@ func (s *posix) ReadAll(volume, path string) (buf []byte, err error) {
 // ReadFile reads exactly len(buf) bytes into buf. It returns the
 // number of bytes copied. The error is EOF only if no bytes were
 // read. On return, n == len(buf) if and only if err == nil. n == 0
-// for io.EOF. Additionally ReadFile also starts reading from an
-// offset.
+// for io.EOF.
+// If an EOF happens after reading some but not all the bytes,
+// ReadFull returns ErrUnexpectedEOF.
+// Additionally ReadFile also starts reading from an offset.
+// ReadFile symantics are same as io.ReadFull
 func (s *posix) ReadFile(volume string, path string, offset int64, buf []byte) (n int64, err error) {
 	defer func() {
 		if err == syscall.EIO {
@@ -461,8 +521,7 @@ func (s *posix) ReadFile(volume string, path string, offset int64, buf []byte) (
 		return 0, errFaultyDisk
 	}
 
-	// Check disk availability.
-	if _, err = getDiskInfo(s.diskPath); err != nil {
+	if err = s.checkDiskFound(); err != nil {
 		return 0, err
 	}
 
@@ -481,7 +540,7 @@ func (s *posix) ReadFile(volume string, path string, offset int64, buf []byte) (
 
 	// Validate effective path length before reading.
 	filePath := pathJoin(volumeDir, path)
-	if err = checkPathLength(filePath); err != nil {
+	if err = checkPathLength(preparePath(filePath)); err != nil {
 		return 0, err
 	}
 
@@ -492,7 +551,7 @@ func (s *posix) ReadFile(volume string, path string, offset int64, buf []byte) (
 			return 0, errFileNotFound
 		} else if os.IsPermission(err) {
 			return 0, errFileAccessDenied
-		} else if strings.Contains(err.Error(), "not a directory") {
+		} else if isSysErrNotDir(err) {
 			return 0, errFileAccessDenied
 		}
 		return 0, err
@@ -524,6 +583,125 @@ func (s *posix) ReadFile(volume string, path string, offset int64, buf []byte) (
 	return int64(m), err
 }
 
+func (s *posix) createFile(volume, path string) (f *os.File, err error) {
+	defer func() {
+		if err == syscall.EIO {
+			atomic.AddInt32(&s.ioErrCount, 1)
+		}
+	}()
+
+	if s.ioErrCount > maxAllowedIOError {
+		return nil, errFaultyDisk
+	}
+
+	if err = s.checkDiskFound(); err != nil {
+		return nil, err
+	}
+
+	volumeDir, err := s.getVolDir(volume)
+	if err != nil {
+		return nil, err
+	}
+	// Stat a volume entry.
+	_, err = os.Stat(preparePath(volumeDir))
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, errVolumeNotFound
+		}
+		return nil, err
+	}
+
+	filePath := pathJoin(volumeDir, path)
+	if err = checkPathLength(preparePath(filePath)); err != nil {
+		return nil, err
+	}
+
+	// Verify if the file already exists and is not of regular type.
+	var st os.FileInfo
+	if st, err = os.Stat(preparePath(filePath)); err == nil {
+		if !st.Mode().IsRegular() {
+			return nil, errIsNotRegular
+		}
+	} else {
+		// Create top level directories if they don't exist.
+		// with mode 0777 mkdir honors system umask.
+		if err = mkdirAll(preparePath(slashpath.Dir(filePath)), 0777); err != nil {
+			// File path cannot be verified since one of the parents is a file.
+			if isSysErrNotDir(err) {
+				return nil, errFileAccessDenied
+			} else if isSysErrPathNotFound(err) {
+				// Add specific case for windows.
+				return nil, errFileAccessDenied
+			}
+			return nil, err
+		}
+	}
+
+	w, err := os.OpenFile(preparePath(filePath), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0666)
+	if err != nil {
+		// File path cannot be verified since one of the parents is a file.
+		if isSysErrNotDir(err) {
+			return nil, errFileAccessDenied
+		}
+		return nil, err
+	}
+
+	return w, nil
+}
+
+// PrepareFile - run prior actions before creating a new file for optimization purposes
+// Currently we use fallocate when available to avoid disk fragmentation as much as possible
+func (s *posix) PrepareFile(volume, path string, fileSize int64) (err error) {
+
+	// It doesn't make sense to create a negative-sized file
+	if fileSize <= 0 {
+		return errInvalidArgument
+	}
+
+	defer func() {
+		if err == syscall.EIO {
+			atomic.AddInt32(&s.ioErrCount, 1)
+		}
+	}()
+
+	if s.ioErrCount > maxAllowedIOError {
+		return errFaultyDisk
+	}
+
+	// Validate if disk is indeed free.
+	if err = s.checkDiskFree(); err != nil {
+		return err
+	}
+
+	// Create file if not found
+	w, err := s.createFile(volume, path)
+	if err != nil {
+		return err
+	}
+
+	// Close upon return.
+	defer w.Close()
+
+	// Allocate needed disk space to append data
+	e := Fallocate(int(w.Fd()), 0, fileSize)
+
+	// Ignore errors when Fallocate is not supported in the current system
+	if e != nil && !isSysErrNoSys(e) && !isSysErrOpNotSupported(e) {
+		switch {
+		case isSysErrNoSpace(e):
+			err = errDiskFull
+		case isSysErrIO(e):
+			err = e
+		default:
+			// For errors: EBADF, EINTR, EINVAL, ENODEV, EPERM, ESPIPE  and ETXTBSY
+			// Appending was failed anyway, returns unexpected error
+			err = errUnexpected
+		}
+		return err
+	}
+	return nil
+}
+
 // AppendFile - append a byte array at path, if file doesn't exist at
 // path this call explicitly creates it.
 func (s *posix) AppendFile(volume, path string, buf []byte) (err error) {
@@ -537,63 +715,22 @@ func (s *posix) AppendFile(volume, path string, buf []byte) (err error) {
 		return errFaultyDisk
 	}
 
-	// Validate if disk is free.
-	if err = checkDiskFree(s.diskPath, s.minFreeDisk); err != nil {
-		return err
-	}
-
-	volumeDir, err := s.getVolDir(volume)
+	// Create file if not found
+	w, err := s.createFile(volume, path)
 	if err != nil {
-		return err
-	}
-	// Stat a volume entry.
-	_, err = os.Stat(preparePath(volumeDir))
-	if err != nil {
-		if os.IsNotExist(err) {
-			return errVolumeNotFound
-		}
-		return err
-	}
-	filePath := pathJoin(volumeDir, path)
-	if err = checkPathLength(filePath); err != nil {
-		return err
-	}
-	// Verify if the file already exists and is not of regular type.
-	var st os.FileInfo
-	if st, err = os.Stat(preparePath(filePath)); err == nil {
-		if !st.Mode().IsRegular() {
-			return errIsNotRegular
-		}
-	}
-	// Create top level directories if they don't exist.
-	// with mode 0777 mkdir honors system umask.
-	if err = mkdirAll(filepath.Dir(filePath), 0777); err != nil {
-		// File path cannot be verified since one of the parents is a file.
-		if strings.Contains(err.Error(), "not a directory") {
-			return errFileAccessDenied
-		} else if runtime.GOOS == "windows" && strings.Contains(err.Error(), "system cannot find the path specified") {
-			// Add specific case for windows.
-			return errFileAccessDenied
-		}
-		return err
-	}
-
-	// Creates the named file with mode 0666 (before umask), or starts appending
-	// to an existig file.
-	w, err := os.OpenFile(preparePath(filePath), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0666)
-	if err != nil {
-		// File path cannot be verified since one of the parents is a file.
-		if strings.Contains(err.Error(), "not a directory") {
-			return errFileAccessDenied
-		}
 		return err
 	}
 
 	// Close upon return.
 	defer w.Close()
 
+	bufp := s.pool.Get().(*[]byte)
+
+	// Reuse buffer.
+	defer s.pool.Put(bufp)
+
 	// Return io.Copy
-	_, err = io.Copy(w, bytes.NewReader(buf))
+	_, err = io.CopyBuffer(w, bytes.NewReader(buf), *bufp)
 	return err
 }
 
@@ -609,8 +746,7 @@ func (s *posix) StatFile(volume, path string) (file FileInfo, err error) {
 		return FileInfo{}, errFaultyDisk
 	}
 
-	// Check disk availability.
-	if _, err = getDiskInfo(s.diskPath); err != nil {
+	if err = s.checkDiskFound(); err != nil {
 		return FileInfo{}, err
 	}
 
@@ -628,7 +764,7 @@ func (s *posix) StatFile(volume, path string) (file FileInfo, err error) {
 	}
 
 	filePath := slashpath.Join(volumeDir, path)
-	if err = checkPathLength(filePath); err != nil {
+	if err = checkPathLength(preparePath(filePath)); err != nil {
 		return FileInfo{}, err
 	}
 	st, err := os.Stat(preparePath(filePath))
@@ -639,7 +775,7 @@ func (s *posix) StatFile(volume, path string) (file FileInfo, err error) {
 		}
 
 		// File path cannot be verified since one of the parents is a file.
-		if strings.Contains(err.Error(), "not a directory") {
+		if isSysErrNotDir(err) {
 			return FileInfo{}, errFileNotFound
 		}
 
@@ -680,6 +816,11 @@ func deleteFile(basePath, deletePath string) error {
 	}
 	// Attempt to remove path.
 	if err := os.Remove(preparePath(deletePath)); err != nil {
+		if os.IsNotExist(err) {
+			return errFileNotFound
+		} else if os.IsPermission(err) {
+			return errFileAccessDenied
+		}
 		return err
 	}
 	// Recursively go down the next path and delete again.
@@ -701,8 +842,7 @@ func (s *posix) DeleteFile(volume, path string) (err error) {
 		return errFaultyDisk
 	}
 
-	// Check disk availability.
-	if _, err = getDiskInfo(s.diskPath); err != nil {
+	if err = s.checkDiskFound(); err != nil {
 		return err
 	}
 
@@ -722,7 +862,7 @@ func (s *posix) DeleteFile(volume, path string) (err error) {
 	// Following code is needed so that we retain "/" suffix if any in
 	// path argument.
 	filePath := pathJoin(volumeDir, path)
-	if err = checkPathLength(filePath); err != nil {
+	if err = checkPathLength(preparePath(filePath)); err != nil {
 		return err
 	}
 
@@ -742,8 +882,7 @@ func (s *posix) RenameFile(srcVolume, srcPath, dstVolume, dstPath string) (err e
 		return errFaultyDisk
 	}
 
-	// Validate if disk is free.
-	if err = checkDiskFree(s.diskPath, s.minFreeDisk); err != nil {
+	if err = s.checkDiskFound(); err != nil {
 		return err
 	}
 
@@ -777,11 +916,11 @@ func (s *posix) RenameFile(srcVolume, srcPath, dstVolume, dstPath string) (err e
 		return errFileAccessDenied
 	}
 	srcFilePath := slashpath.Join(srcVolumeDir, srcPath)
-	if err = checkPathLength(srcFilePath); err != nil {
+	if err = checkPathLength(preparePath(srcFilePath)); err != nil {
 		return err
 	}
 	dstFilePath := slashpath.Join(dstVolumeDir, dstPath)
-	if err = checkPathLength(dstFilePath); err != nil {
+	if err = checkPathLength(preparePath(dstFilePath)); err != nil {
 		return err
 	}
 	if srcIsDir {
@@ -798,9 +937,9 @@ func (s *posix) RenameFile(srcVolume, srcPath, dstVolume, dstPath string) (err e
 	// Creates all the parent directories, with mode 0777 mkdir honors system umask.
 	if err = mkdirAll(preparePath(slashpath.Dir(dstFilePath)), 0777); err != nil {
 		// File path cannot be verified since one of the parents is a file.
-		if strings.Contains(err.Error(), "not a directory") {
+		if isSysErrNotDir(err) {
 			return errFileAccessDenied
-		} else if strings.Contains(err.Error(), "The system cannot find the path specified.") && runtime.GOOS == "windows" {
+		} else if isSysErrPathNotFound(err) {
 			// This is a special case should be handled only for
 			// windows, because windows API does not return "not a
 			// directory" error message. Handle this specifically here.
@@ -816,5 +955,11 @@ func (s *posix) RenameFile(srcVolume, srcPath, dstVolume, dstPath string) (err e
 		}
 		return err
 	}
+
+	// Remove parent dir of the source file if empty
+	if parentDir := slashpath.Dir(srcFilePath); isDirEmpty(parentDir) {
+		deleteFile(srcVolumeDir, parentDir)
+	}
+
 	return nil
 }

@@ -16,8 +16,18 @@
 
 package cmd
 
+import "github.com/minio/minio/pkg/disk"
+
 // StorageAPI interface.
 type StorageAPI interface {
+	// Stringified version of disk.
+	String() string
+
+	// Storage operations.
+	Init() (err error)
+	Close() (err error)
+	DiskInfo() (info disk.Info, err error)
+
 	// Volume operations.
 	MakeVol(volume string) (err error)
 	ListVols() (vols []VolInfo, err error)
@@ -27,6 +37,7 @@ type StorageAPI interface {
 	// File operations.
 	ListDir(volume, dirPath string) ([]string, error)
 	ReadFile(volume string, path string, offset int64, buf []byte) (n int64, err error)
+	PrepareFile(volume string, path string, len int64) (err error)
 	AppendFile(volume string, path string, buf []byte) (err error)
 	RenameFile(srcVolume, srcPath, dstVolume, dstPath string) error
 	StatFile(volume string, path string) (file FileInfo, err error)

@@ -18,9 +18,8 @@ package cmd
 
 import (
 	"bytes"
-	"crypto/md5"
-	"encoding/base64"
-	"encoding/hex"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/xml"
 	"fmt"
 	"io"
@@ -32,6 +31,8 @@ import (
 	"sync"
 	"time"
 
+	humanize "github.com/dustin/go-humanize"
+
 	. "gopkg.in/check.v1"
 )
 
@@ -42,18 +43,46 @@ type TestSuiteCommon struct {
 	endPoint   string
 	accessKey  string
 	secretKey  string
+	signer     signerType
+	secure     bool
+	transport  *http.Transport
 }
 
 // Init and run test on FS backend.
-var _ = Suite(&TestSuiteCommon{serverType: "FS"})
+var _ = Suite(&TestSuiteCommon{serverType: "FS", signer: signerV4})
+
+// Init and run test on FS backend with AWS signature v2.
+var _ = Suite(&TestSuiteCommon{serverType: "FS", signer: signerV2})
+
+// Init and run test on FS backend, with tls enabled.
+var _ = Suite(&TestSuiteCommon{serverType: "FS", signer: signerV4, secure: true})
 
 // Init and run test on XL backend.
-var _ = Suite(&TestSuiteCommon{serverType: "XL"})
+var _ = Suite(&TestSuiteCommon{serverType: "XL", signer: signerV4})
 
 // Setting up the test suite.
 // Starting the Test server with temporary FS backend.
 func (s *TestSuiteCommon) SetUpSuite(c *C) {
-	s.testServer = StartTestServer(c, s.serverType)
+	if s.secure {
+		cert, key, err := generateTLSCertKey("127.0.0.1")
+		c.Assert(err, IsNil)
+
+		s.testServer = StartTestTLSServer(c, s.serverType, cert, key)
+
+		rootCAs := x509.NewCertPool()
+		rootCAs.AppendCertsFromPEM(cert)
+		tlsConfig := &tls.Config{
+			RootCAs: rootCAs,
+		}
+		tlsConfig.BuildNameToCertificate()
+
+		s.transport = &http.Transport{
+			TLSClientConfig: tlsConfig,
+		}
+	} else {
+		s.testServer = StartTestServer(c, s.serverType)
+		s.transport = &http.Transport{}
+	}
 	s.endPoint = s.testServer.Server.URL
 	s.accessKey = s.testServer.AccessKey
 	s.secretKey = s.testServer.SecretKey
@@ -71,101 +100,38 @@ func (s *TestSuiteCommon) TestAuth(c *C) {
 	accessID, err := genAccessKeyID()
 	c.Assert(err, IsNil)
 
-	c.Assert(len(secretID), Equals, minioSecretID)
-	c.Assert(len(accessID), Equals, minioAccessID)
+	c.Assert(len(secretID), Equals, secretKeyMaxLen)
+	c.Assert(len(accessID), Equals, accessKeyMaxLen)
 }
 
-// TestBucketNotification - Inserts the bucket notification and verifies it by fetching the notification back.
-func (s *TestSuiteCommon) TestBucketNotification(c *C) {
+func (s *TestSuiteCommon) TestBucketSQSNotification(c *C) {
 	// Sample bucket notification.
-	bucketNotificationBuf := `<NotificationConfiguration><TopicConfiguration><Event>s3:ObjectCreated:Put</Event><Filter><S3Key><FilterRule><Name>prefix</Name><Value>images/</Value></FilterRule></S3Key></Filter><Id>1</Id><Topic>arn:minio:sns:us-east-1:444455556666:listen</Topic></TopicConfiguration></NotificationConfiguration>`
-
+	bucketNotificationBuf := `<NotificationConfiguration><QueueConfiguration><Event>s3:ObjectCreated:Put</Event><Filter><S3Key><FilterRule><Name>prefix</Name><Value>images/</Value></FilterRule></S3Key></Filter><Id>1</Id><Queue>arn:minio:sqs:us-east-1:444455556666:amqp</Queue></QueueConfiguration></NotificationConfiguration>`
 	// generate a random bucket Name.
 	bucketName := getRandomBucketName()
 	// HTTP request to create the bucket.
 	request, err := newTestSignedRequest("PUT", getMakeBucketURL(s.endPoint, bucketName),
-		0, nil, s.accessKey, s.secretKey)
+		0, nil, s.accessKey, s.secretKey, s.signer)
 	c.Assert(err, IsNil)
 
-	client := http.Client{}
+	client := http.Client{Transport: s.transport}
 	// execute the request.
 	response, err := client.Do(request)
 	c.Assert(err, IsNil)
+
 	// assert the http response status code.
 	c.Assert(response.StatusCode, Equals, http.StatusOK)
 
 	request, err = newTestSignedRequest("PUT", getPutNotificationURL(s.endPoint, bucketName),
-		int64(len(bucketNotificationBuf)), bytes.NewReader([]byte(bucketNotificationBuf)), s.accessKey, s.secretKey)
+		int64(len(bucketNotificationBuf)), bytes.NewReader([]byte(bucketNotificationBuf)), s.accessKey, s.secretKey, s.signer)
 	c.Assert(err, IsNil)
 
-	client = http.Client{}
+	client = http.Client{Transport: s.transport}
 	// execute the HTTP request.
 	response, err = client.Do(request)
 
 	c.Assert(err, IsNil)
-	c.Assert(response.StatusCode, Equals, http.StatusOK)
-
-	// Fetch the uploaded policy.
-	request, err = newTestSignedRequest("GET", getGetNotificationURL(s.endPoint, bucketName), 0, nil,
-		s.accessKey, s.secretKey)
-	c.Assert(err, IsNil)
-
-	client = http.Client{}
-	response, err = client.Do(request)
-	c.Assert(err, IsNil)
-	c.Assert(response.StatusCode, Equals, http.StatusOK)
-
-	bucketNotificationReadBuf, err := ioutil.ReadAll(response.Body)
-	c.Assert(err, IsNil)
-	// Verify if downloaded policy matches with previousy uploaded.
-	c.Assert(bytes.Equal([]byte(bucketNotificationBuf), bucketNotificationReadBuf), Equals, true)
-
-	invalidBucketNotificationBuf := `<NotificationConfiguration><TopicConfiguration><Event>s3:ObjectCreated:Put</Event><Filter><S3Key><FilterRule><Name>prefix</Name><Value>images/</Value></FilterRule></S3Key></Filter><Id>1</Id><Topic>arn:minio:sns:us-east-1:444455556666:minio</Topic></TopicConfiguration></NotificationConfiguration>`
-
-	request, err = newTestSignedRequest("PUT", getPutNotificationURL(s.endPoint, bucketName),
-		int64(len(invalidBucketNotificationBuf)), bytes.NewReader([]byte(invalidBucketNotificationBuf)), s.accessKey, s.secretKey)
-	c.Assert(err, IsNil)
-
-	client = http.Client{}
-	// execute the HTTP request.
-	response, err = client.Do(request)
-	c.Assert(err, IsNil)
-
 	verifyError(c, response, "InvalidArgument", "A specified destination ARN does not exist or is not well-formed. Verify the destination ARN.", http.StatusBadRequest)
-
-	invalidBucketNotificationBuf = `<NotificationConfiguration><TopicConfiguration><Event>s3:ObjectCreated:Put</Event><Filter><S3Key><FilterRule><Name>prefix</Name><Value>images/</Value></FilterRule></S3Key></Filter><Id>1</Id><Topic>arn:minio:sns:us-west-1:444455556666:listen</Topic></TopicConfiguration></NotificationConfiguration>`
-	request, err = newTestSignedRequest("PUT", getPutNotificationURL(s.endPoint, bucketName),
-		int64(len(invalidBucketNotificationBuf)), bytes.NewReader([]byte(invalidBucketNotificationBuf)), s.accessKey, s.secretKey)
-	c.Assert(err, IsNil)
-
-	client = http.Client{}
-	// execute the HTTP request.
-	response, err = client.Do(request)
-	c.Assert(err, IsNil)
-
-	verifyError(c, response, "InvalidArgument", "A specified destination is in a different region than the bucket. You must use a destination that resides in the same region as the bucket.", http.StatusBadRequest)
-
-	invalidBucketNotificationBuf = `<NotificationConfiguration><TopicConfiguration><Event>s3:ObjectCreated:Invalid</Event><Filter><S3Key><FilterRule><Name>prefix</Name><Value>images/</Value></FilterRule></S3Key></Filter><Id>1</Id><Topic>arn:minio:sns:us-east-1:444455556666:listen</Topic></TopicConfiguration></NotificationConfiguration>`
-	request, err = newTestSignedRequest("PUT", getPutNotificationURL(s.endPoint, bucketName),
-		int64(len(invalidBucketNotificationBuf)), bytes.NewReader([]byte(invalidBucketNotificationBuf)), s.accessKey, s.secretKey)
-	c.Assert(err, IsNil)
-
-	client = http.Client{}
-	// execute the HTTP request.
-	response, err = client.Do(request)
-	c.Assert(err, IsNil)
-	verifyError(c, response, "InvalidArgument", "A specified event is not supported for notifications.", http.StatusBadRequest)
-
-	bucketNotificationDuplicates := `<NotificationConfiguration><TopicConfiguration><Event>s3:ObjectCreated:Put</Event><Filter><S3Key><FilterRule><Name>prefix</Name><Value>images/</Value></FilterRule></S3Key></Filter><Id>1</Id><Topic>arn:minio:sns:us-east-1:444455556666:listen</Topic></TopicConfiguration><TopicConfiguration><Event>s3:ObjectCreated:Put</Event><Filter><S3Key><FilterRule><Name>prefix</Name><Value>images/</Value></FilterRule></S3Key></Filter><Id>1</Id><Topic>arn:minio:sns:us-east-1:444455556666:listen</Topic></TopicConfiguration></NotificationConfiguration>`
-	request, err = newTestSignedRequest("PUT", getPutNotificationURL(s.endPoint, bucketName),
-		int64(len(bucketNotificationDuplicates)), bytes.NewReader([]byte(bucketNotificationDuplicates)), s.accessKey, s.secretKey)
-	c.Assert(err, IsNil)
-
-	client = http.Client{}
-	// execute the HTTP request.
-	response, err = client.Do(request)
-	c.Assert(err, IsNil)
-	verifyError(c, response, "InvalidArgument", "Configurations overlap. Configurations on the same bucket cannot share a common event type.", http.StatusBadRequest)
 }
 
 // TestBucketPolicy - Inserts the bucket policy and verifies it by fetching the policy back.
@@ -180,10 +146,10 @@ func (s *TestSuiteCommon) TestBucketPolicy(c *C) {
 	bucketPolicyStr := fmt.Sprintf(bucketPolicyBuf, bucketName, bucketName)
 	// HTTP request to create the bucket.
 	request, err := newTestSignedRequest("PUT", getMakeBucketURL(s.endPoint, bucketName),
-		0, nil, s.accessKey, s.secretKey)
+		0, nil, s.accessKey, s.secretKey, s.signer)
 	c.Assert(err, IsNil)
 
-	client := http.Client{}
+	client := http.Client{Transport: s.transport}
 	// execute the request.
 	response, err := client.Do(request)
 	c.Assert(err, IsNil)
@@ -192,10 +158,10 @@ func (s *TestSuiteCommon) TestBucketPolicy(c *C) {
 
 	/// Put a new bucket policy.
 	request, err = newTestSignedRequest("PUT", getPutPolicyURL(s.endPoint, bucketName),
-		int64(len(bucketPolicyStr)), bytes.NewReader([]byte(bucketPolicyStr)), s.accessKey, s.secretKey)
+		int64(len(bucketPolicyStr)), bytes.NewReader([]byte(bucketPolicyStr)), s.accessKey, s.secretKey, s.signer)
 	c.Assert(err, IsNil)
 
-	client = http.Client{}
+	client = http.Client{Transport: s.transport}
 	// execute the HTTP request to create bucket.
 	response, err = client.Do(request)
 	c.Assert(err, IsNil)
@@ -203,10 +169,10 @@ func (s *TestSuiteCommon) TestBucketPolicy(c *C) {
 
 	// Fetch the uploaded policy.
 	request, err = newTestSignedRequest("GET", getGetPolicyURL(s.endPoint, bucketName), 0, nil,
-		s.accessKey, s.secretKey)
+		s.accessKey, s.secretKey, s.signer)
 	c.Assert(err, IsNil)
 
-	client = http.Client{}
+	client = http.Client{Transport: s.transport}
 	response, err = client.Do(request)
 	c.Assert(err, IsNil)
 	c.Assert(response.StatusCode, Equals, http.StatusOK)
@@ -218,20 +184,20 @@ func (s *TestSuiteCommon) TestBucketPolicy(c *C) {
 
 	// Delete policy.
 	request, err = newTestSignedRequest("DELETE", getDeletePolicyURL(s.endPoint, bucketName), 0, nil,
-		s.accessKey, s.secretKey)
+		s.accessKey, s.secretKey, s.signer)
 	c.Assert(err, IsNil)
 
-	client = http.Client{}
+	client = http.Client{Transport: s.transport}
 	response, err = client.Do(request)
 	c.Assert(err, IsNil)
 	c.Assert(response.StatusCode, Equals, http.StatusNoContent)
 
 	// Verify if the policy was indeed deleted.
 	request, err = newTestSignedRequest("GET", getGetPolicyURL(s.endPoint, bucketName),
-		0, nil, s.accessKey, s.secretKey)
+		0, nil, s.accessKey, s.secretKey, s.signer)
 	c.Assert(err, IsNil)
 
-	client = http.Client{}
+	client = http.Client{Transport: s.transport}
 	response, err = client.Do(request)
 	c.Assert(err, IsNil)
 	c.Assert(response.StatusCode, Equals, http.StatusNotFound)
@@ -243,10 +209,10 @@ func (s *TestSuiteCommon) TestDeleteBucket(c *C) {
 
 	// HTTP request to create the bucket.
 	request, err := newTestSignedRequest("PUT", getMakeBucketURL(s.endPoint, bucketName),
-		0, nil, s.accessKey, s.secretKey)
+		0, nil, s.accessKey, s.secretKey, s.signer)
 	c.Assert(err, IsNil)
 
-	client := http.Client{}
+	client := http.Client{Transport: s.transport}
 	response, err := client.Do(request)
 	c.Assert(err, IsNil)
 	// assert the response status code.
@@ -254,10 +220,10 @@ func (s *TestSuiteCommon) TestDeleteBucket(c *C) {
 
 	// construct request to delete the bucket.
 	request, err = newTestSignedRequest("DELETE", getDeleteBucketURL(s.endPoint, bucketName),
-		0, nil, s.accessKey, s.secretKey)
+		0, nil, s.accessKey, s.secretKey, s.signer)
 	c.Assert(err, IsNil)
 
-	client = http.Client{}
+	client = http.Client{Transport: s.transport}
 	response, err = client.Do(request)
 	c.Assert(err, IsNil)
 	// Assert the response status code.
@@ -271,10 +237,10 @@ func (s *TestSuiteCommon) TestDeleteBucketNotEmpty(c *C) {
 
 	// HTTP request to create the bucket.
 	request, err := newTestSignedRequest("PUT", getMakeBucketURL(s.endPoint, bucketName),
-		0, nil, s.accessKey, s.secretKey)
+		0, nil, s.accessKey, s.secretKey, s.signer)
 	c.Assert(err, IsNil)
 
-	client := http.Client{}
+	client := http.Client{Transport: s.transport}
 	// execute the request.
 	response, err := client.Do(request)
 	c.Assert(err, IsNil)
@@ -285,10 +251,10 @@ func (s *TestSuiteCommon) TestDeleteBucketNotEmpty(c *C) {
 	// "test-object" is the object name.
 	objectName := "test-object"
 	request, err = newTestSignedRequest("PUT", getPutObjectURL(s.endPoint, bucketName, objectName),
-		0, nil, s.accessKey, s.secretKey)
+		0, nil, s.accessKey, s.secretKey, s.signer)
 	c.Assert(err, IsNil)
 
-	client = http.Client{}
+	client = http.Client{Transport: s.transport}
 	// execute the request to complete object upload.
 	response, err = client.Do(request)
 	c.Assert(err, IsNil)
@@ -299,25 +265,121 @@ func (s *TestSuiteCommon) TestDeleteBucketNotEmpty(c *C) {
 	// making an attempt to delete an non-empty bucket.
 	// expected to fail.
 	request, err = newTestSignedRequest("DELETE", getDeleteBucketURL(s.endPoint, bucketName),
-		0, nil, s.accessKey, s.secretKey)
+		0, nil, s.accessKey, s.secretKey, s.signer)
 	c.Assert(err, IsNil)
 
-	client = http.Client{}
+	client = http.Client{Transport: s.transport}
 	response, err = client.Do(request)
 	c.Assert(err, IsNil)
 	c.Assert(response.StatusCode, Equals, http.StatusConflict)
 
 }
 
+func (s *TestSuiteCommon) TestListenBucketNotificationHandler(c *C) {
+	// generate a random bucket name.
+	bucketName := getRandomBucketName()
+	// HTTP request to create the bucket.
+	req, err := newTestSignedRequest("PUT", getMakeBucketURL(s.endPoint, bucketName),
+		0, nil, s.accessKey, s.secretKey, s.signer)
+	c.Assert(err, IsNil)
+
+	client := http.Client{Transport: s.transport}
+	// execute the request.
+	response, err := client.Do(req)
+	c.Assert(err, IsNil)
+	// assert the http response status code.
+	c.Assert(response.StatusCode, Equals, http.StatusOK)
+
+	invalidBucket := "Invalid\\Bucket"
+	tooByte := bytes.Repeat([]byte("a"), 1025)
+	tooBigPrefix := string(tooByte)
+	validEvents := []string{"s3:ObjectCreated:*", "s3:ObjectRemoved:*"}
+	invalidEvents := []string{"invalidEvent"}
+
+	req, err = newTestSignedRequest("GET",
+		getListenBucketNotificationURL(s.endPoint, invalidBucket, []string{}, []string{}, []string{}),
+		0, nil, s.accessKey, s.secretKey, s.signer)
+	c.Assert(err, IsNil)
+
+	client = http.Client{Transport: s.transport}
+	// execute the request.
+	response, err = client.Do(req)
+	c.Assert(err, IsNil)
+	verifyError(c, response, "InvalidBucketName", "The specified bucket is not valid.", http.StatusBadRequest)
+
+	req, err = newTestSignedRequest("GET",
+		getListenBucketNotificationURL(s.endPoint, bucketName, []string{}, []string{}, invalidEvents),
+		0, nil, s.accessKey, s.secretKey, s.signer)
+	c.Assert(err, IsNil)
+
+	client = http.Client{Transport: s.transport}
+	// execute the request.
+	response, err = client.Do(req)
+	c.Assert(err, IsNil)
+	verifyError(c, response, "InvalidArgument", "A specified event is not supported for notifications.", http.StatusBadRequest)
+
+	req, err = newTestSignedRequest("GET",
+		getListenBucketNotificationURL(s.endPoint, bucketName, []string{tooBigPrefix}, []string{}, validEvents),
+		0, nil, s.accessKey, s.secretKey, s.signer)
+	c.Assert(err, IsNil)
+
+	client = http.Client{Transport: s.transport}
+	// execute the request.
+	response, err = client.Do(req)
+	c.Assert(err, IsNil)
+	verifyError(c, response, "InvalidArgument", "Size of filter rule value cannot exceed 1024 bytes in UTF-8 representation", http.StatusBadRequest)
+
+	req, err = newTestSignedRequest("GET",
+		getListenBucketNotificationURL(s.endPoint, bucketName, []string{}, []string{}, validEvents),
+		0, nil, s.accessKey, s.secretKey, s.signer)
+	c.Assert(err, IsNil)
+
+	req.Header.Set("x-amz-content-sha256", "somethingElse")
+	client = http.Client{Transport: s.transport}
+	// execute the request.
+	response, err = client.Do(req)
+	c.Assert(err, IsNil)
+	if s.signer == signerV4 {
+		verifyError(c, response, "XAmzContentSHA256Mismatch", "The provided 'x-amz-content-sha256' header does not match what was computed.", http.StatusBadRequest)
+	}
+
+	// Change global value from 5 second to 100millisecond.
+	globalSNSConnAlive = 100 * time.Millisecond
+	req, err = newTestSignedRequest("GET",
+		getListenBucketNotificationURL(s.endPoint, bucketName,
+			[]string{}, []string{}, validEvents), 0, nil, s.accessKey, s.secretKey, s.signer)
+	c.Assert(err, IsNil)
+	client = http.Client{Transport: s.transport}
+	// execute the request.
+	response, err = client.Do(req)
+	c.Assert(err, IsNil)
+	c.Assert(response.StatusCode, Equals, http.StatusOK)
+	// FIXME: uncomment this in future when we have a code to read notifications from.
+	// go func() {
+	// 	buf := bytes.NewReader(tooByte)
+	// 	rreq, rerr := newTestSignedRequest("GET",
+	// 		getPutObjectURL(s.endPoint, bucketName, "myobject/1"),
+	// 		int64(buf.Len()), buf, s.accessKey, s.secretKey, s.signer)
+	// 	c.Assert(rerr, IsNil)
+	// 	client = http.Client{Transport: s.transport}
+	// 	// execute the request.
+	// 	resp, rerr := client.Do(rreq)
+	// 	c.Assert(rerr, IsNil)
+	// 	c.Assert(resp.StatusCode, Equals, http.StatusOK)
+	// }()
+	response.Body.Close() // FIXME. Find a way to read from the returned body.
+}
+
+// Test deletes multple objects and verifies server resonse.
 func (s *TestSuiteCommon) TestDeleteMultipleObjects(c *C) {
 	// generate a random bucket name.
 	bucketName := getRandomBucketName()
 	// HTTP request to create the bucket.
 	request, err := newTestSignedRequest("PUT", getMakeBucketURL(s.endPoint, bucketName),
-		0, nil, s.accessKey, s.secretKey)
+		0, nil, s.accessKey, s.secretKey, s.signer)
 	c.Assert(err, IsNil)
 
-	client := http.Client{}
+	client := http.Client{Transport: s.transport}
 	// execute the request.
 	response, err := client.Do(request)
 	c.Assert(err, IsNil)
@@ -333,10 +395,10 @@ func (s *TestSuiteCommon) TestDeleteMultipleObjects(c *C) {
 		// object Name contains a prefix.
 		objName := fmt.Sprintf("%d/%s", i, objectName)
 		request, err = newTestSignedRequest("PUT", getPutObjectURL(s.endPoint, bucketName, objName),
-			0, nil, s.accessKey, s.secretKey)
+			0, nil, s.accessKey, s.secretKey, s.signer)
 		c.Assert(err, IsNil)
 
-		client = http.Client{}
+		client = http.Client{Transport: s.transport}
 		// execute the http request.
 		response, err = client.Do(request)
 		c.Assert(err, IsNil)
@@ -347,22 +409,15 @@ func (s *TestSuiteCommon) TestDeleteMultipleObjects(c *C) {
 			ObjectName: objName,
 		})
 	}
-	// Append a non-existent object for which the response should be marked
-	// as deleted.
-	delObjReq.Objects = append(delObjReq.Objects, ObjectIdentifier{
-		ObjectName: fmt.Sprintf("%d/%s", 10, objectName),
-	})
-
 	// Marshal delete request.
 	deleteReqBytes, err := xml.Marshal(delObjReq)
 	c.Assert(err, IsNil)
 
-	// object name was "prefix/myobject", an attempt to delelte "prefix"
-	// Should not delete "prefix/myobject"
+	// Delete list of objects.
 	request, err = newTestSignedRequest("POST", getMultiDeleteObjectURL(s.endPoint, bucketName),
-		int64(len(deleteReqBytes)), bytes.NewReader(deleteReqBytes), s.accessKey, s.secretKey)
+		int64(len(deleteReqBytes)), bytes.NewReader(deleteReqBytes), s.accessKey, s.secretKey, s.signer)
 	c.Assert(err, IsNil)
-	client = http.Client{}
+	client = http.Client{Transport: s.transport}
 	response, err = client.Do(request)
 	c.Assert(err, IsNil)
 	c.Assert(response.StatusCode, Equals, http.StatusOK)
@@ -372,8 +427,28 @@ func (s *TestSuiteCommon) TestDeleteMultipleObjects(c *C) {
 	c.Assert(err, IsNil)
 	err = xml.Unmarshal(delRespBytes, &deleteResp)
 	c.Assert(err, IsNil)
-	for i := 0; i <= 10; i++ {
+	for i := 0; i < 10; i++ {
 		// All the objects should be under deleted list (including non-existent object)
+		c.Assert(deleteResp.DeletedObjects[i], DeepEquals, delObjReq.Objects[i])
+	}
+	c.Assert(len(deleteResp.Errors), Equals, 0)
+
+	// Attempt second time results should be same, NoSuchKey for objects not found
+	// shouldn't be set.
+	request, err = newTestSignedRequest("POST", getMultiDeleteObjectURL(s.endPoint, bucketName),
+		int64(len(deleteReqBytes)), bytes.NewReader(deleteReqBytes), s.accessKey, s.secretKey, s.signer)
+	c.Assert(err, IsNil)
+	client = http.Client{Transport: s.transport}
+	response, err = client.Do(request)
+	c.Assert(err, IsNil)
+	c.Assert(response.StatusCode, Equals, http.StatusOK)
+
+	deleteResp = DeleteObjectsResponse{}
+	delRespBytes, err = ioutil.ReadAll(response.Body)
+	c.Assert(err, IsNil)
+	err = xml.Unmarshal(delRespBytes, &deleteResp)
+	c.Assert(err, IsNil)
+	for i := 0; i < 10; i++ {
 		c.Assert(deleteResp.DeletedObjects[i], DeepEquals, delObjReq.Objects[i])
 	}
 	c.Assert(len(deleteResp.Errors), Equals, 0)
@@ -385,10 +460,10 @@ func (s *TestSuiteCommon) TestDeleteObject(c *C) {
 	bucketName := getRandomBucketName()
 	// HTTP request to create the bucket.
 	request, err := newTestSignedRequest("PUT", getMakeBucketURL(s.endPoint, bucketName),
-		0, nil, s.accessKey, s.secretKey)
+		0, nil, s.accessKey, s.secretKey, s.signer)
 	c.Assert(err, IsNil)
 
-	client := http.Client{}
+	client := http.Client{Transport: s.transport}
 	// execute the request.
 	response, err := client.Do(request)
 	c.Assert(err, IsNil)
@@ -399,10 +474,10 @@ func (s *TestSuiteCommon) TestDeleteObject(c *C) {
 	// obtain http request to upload object.
 	// object Name contains a prefix.
 	request, err = newTestSignedRequest("PUT", getPutObjectURL(s.endPoint, bucketName, objectName),
-		0, nil, s.accessKey, s.secretKey)
+		0, nil, s.accessKey, s.secretKey, s.signer)
 	c.Assert(err, IsNil)
 
-	client = http.Client{}
+	client = http.Client{Transport: s.transport}
 	// execute the http request.
 	response, err = client.Do(request)
 	c.Assert(err, IsNil)
@@ -412,9 +487,9 @@ func (s *TestSuiteCommon) TestDeleteObject(c *C) {
 	// object name was "prefix/myobject", an attempt to delelte "prefix"
 	// Should not delete "prefix/myobject"
 	request, err = newTestSignedRequest("DELETE", getDeleteObjectURL(s.endPoint, bucketName, "prefix"),
-		0, nil, s.accessKey, s.secretKey)
+		0, nil, s.accessKey, s.secretKey, s.signer)
 	c.Assert(err, IsNil)
-	client = http.Client{}
+	client = http.Client{Transport: s.transport}
 	response, err = client.Do(request)
 	c.Assert(err, IsNil)
 	c.Assert(response.StatusCode, Equals, http.StatusNoContent)
@@ -422,10 +497,10 @@ func (s *TestSuiteCommon) TestDeleteObject(c *C) {
 	// create http request to HEAD on the object.
 	// this helps to validate the existence of the bucket.
 	request, err = newTestSignedRequest("HEAD", getHeadObjectURL(s.endPoint, bucketName, objectName),
-		0, nil, s.accessKey, s.secretKey)
+		0, nil, s.accessKey, s.secretKey, s.signer)
 	c.Assert(err, IsNil)
 
-	client = http.Client{}
+	client = http.Client{Transport: s.transport}
 	response, err = client.Do(request)
 	c.Assert(err, IsNil)
 	// Assert the HTTP response status code.
@@ -433,9 +508,9 @@ func (s *TestSuiteCommon) TestDeleteObject(c *C) {
 
 	// create HTTP request to delete the object.
 	request, err = newTestSignedRequest("DELETE", getDeleteObjectURL(s.endPoint, bucketName, objectName),
-		0, nil, s.accessKey, s.secretKey)
+		0, nil, s.accessKey, s.secretKey, s.signer)
 	c.Assert(err, IsNil)
-	client = http.Client{}
+	client = http.Client{Transport: s.transport}
 	// execute the http request.
 	response, err = client.Do(request)
 	c.Assert(err, IsNil)
@@ -444,9 +519,9 @@ func (s *TestSuiteCommon) TestDeleteObject(c *C) {
 
 	// Delete of non-existent data should return success.
 	request, err = newTestSignedRequest("DELETE", getDeleteObjectURL(s.endPoint, bucketName, "prefix/myobject1"),
-		0, nil, s.accessKey, s.secretKey)
+		0, nil, s.accessKey, s.secretKey, s.signer)
 	c.Assert(err, IsNil)
-	client = http.Client{}
+	client = http.Client{Transport: s.transport}
 	// execute the http request.
 	response, err = client.Do(request)
 	c.Assert(err, IsNil)
@@ -461,10 +536,10 @@ func (s *TestSuiteCommon) TestNonExistentBucket(c *C) {
 	// create request to HEAD on the bucket.
 	// HEAD on an bucket helps validate the existence of the bucket.
 	request, err := newTestSignedRequest("HEAD", getHEADBucketURL(s.endPoint, bucketName),
-		0, nil, s.accessKey, s.secretKey)
+		0, nil, s.accessKey, s.secretKey, s.signer)
 	c.Assert(err, IsNil)
 
-	client := http.Client{}
+	client := http.Client{Transport: s.transport}
 	// execute the http request.
 	response, err := client.Do(request)
 	c.Assert(err, IsNil)
@@ -478,10 +553,10 @@ func (s *TestSuiteCommon) TestEmptyObject(c *C) {
 	bucketName := getRandomBucketName()
 	// HTTP request to create the bucket.
 	request, err := newTestSignedRequest("PUT", getMakeBucketURL(s.endPoint, bucketName),
-		0, nil, s.accessKey, s.secretKey)
+		0, nil, s.accessKey, s.secretKey, s.signer)
 	c.Assert(err, IsNil)
 
-	client := http.Client{}
+	client := http.Client{Transport: s.transport}
 	// execute the http request.
 	response, err := client.Do(request)
 	c.Assert(err, IsNil)
@@ -491,10 +566,10 @@ func (s *TestSuiteCommon) TestEmptyObject(c *C) {
 	objectName := "test-object"
 	// construct http request for uploading the object.
 	request, err = newTestSignedRequest("PUT", getPutObjectURL(s.endPoint, bucketName, objectName),
-		0, nil, s.accessKey, s.secretKey)
+		0, nil, s.accessKey, s.secretKey, s.signer)
 	c.Assert(err, IsNil)
 
-	client = http.Client{}
+	client = http.Client{Transport: s.transport}
 	// execute the upload request.
 	response, err = client.Do(request)
 	c.Assert(err, IsNil)
@@ -503,10 +578,10 @@ func (s *TestSuiteCommon) TestEmptyObject(c *C) {
 
 	// make HTTP request to fetch the object.
 	request, err = newTestSignedRequest("GET", getGetObjectURL(s.endPoint, bucketName, objectName),
-		0, nil, s.accessKey, s.secretKey)
+		0, nil, s.accessKey, s.secretKey, s.signer)
 	c.Assert(err, IsNil)
 
-	client = http.Client{}
+	client = http.Client{Transport: s.transport}
 	// execute the http request to fetch object.
 	response, err = client.Do(request)
 	c.Assert(err, IsNil)
@@ -526,19 +601,19 @@ func (s *TestSuiteCommon) TestBucket(c *C) {
 	bucketName := getRandomBucketName()
 
 	request, err := newTestSignedRequest("PUT", getMakeBucketURL(s.endPoint, bucketName),
-		0, nil, s.accessKey, s.secretKey)
+		0, nil, s.accessKey, s.secretKey, s.signer)
 	c.Assert(err, IsNil)
 
-	client := http.Client{}
+	client := http.Client{Transport: s.transport}
 	response, err := client.Do(request)
 	c.Assert(err, IsNil)
 	c.Assert(response.StatusCode, Equals, http.StatusOK)
 
 	request, err = newTestSignedRequest("HEAD", getMakeBucketURL(s.endPoint, bucketName),
-		0, nil, s.accessKey, s.secretKey)
+		0, nil, s.accessKey, s.secretKey, s.signer)
 	c.Assert(err, IsNil)
 
-	client = http.Client{}
+	client = http.Client{Transport: s.transport}
 	response, err = client.Do(request)
 	c.Assert(err, IsNil)
 	c.Assert(response.StatusCode, Equals, http.StatusOK)
@@ -551,10 +626,10 @@ func (s *TestSuiteCommon) TestObjectGetAnonymous(c *C) {
 	buffer := bytes.NewReader([]byte("hello world"))
 	// HTTP request to create the bucket.
 	request, err := newTestSignedRequest("PUT", getMakeBucketURL(s.endPoint, bucketName),
-		0, nil, s.accessKey, s.secretKey)
+		0, nil, s.accessKey, s.secretKey, s.signer)
 	c.Assert(err, IsNil)
 
-	client := http.Client{}
+	client := http.Client{Transport: s.transport}
 	// execute the make bucket http request.
 	response, err := client.Do(request)
 	c.Assert(err, IsNil)
@@ -564,10 +639,10 @@ func (s *TestSuiteCommon) TestObjectGetAnonymous(c *C) {
 	objectName := "testObject"
 	// create HTTP request to upload the object.
 	request, err = newTestSignedRequest("PUT", getPutObjectURL(s.endPoint, bucketName, objectName),
-		int64(buffer.Len()), buffer, s.accessKey, s.secretKey)
+		int64(buffer.Len()), buffer, s.accessKey, s.secretKey, s.signer)
 	c.Assert(err, IsNil)
 
-	client = http.Client{}
+	client = http.Client{Transport: s.transport}
 	// execute the HTTP request to upload the object.
 	response, err = client.Do(request)
 	c.Assert(err, IsNil)
@@ -575,13 +650,13 @@ func (s *TestSuiteCommon) TestObjectGetAnonymous(c *C) {
 	c.Assert(response.StatusCode, Equals, http.StatusOK)
 
 	// initiate anonymous HTTP request to fetch the object which does not exist. We need to return AccessDenied.
-	response, err = http.Get(getGetObjectURL(s.endPoint, bucketName, objectName+".1"))
+	response, err = client.Get(getGetObjectURL(s.endPoint, bucketName, objectName+".1"))
 	c.Assert(err, IsNil)
 	// assert the http response status code.
 	verifyError(c, response, "AccessDenied", "Access Denied.", http.StatusForbidden)
 
 	// initiate anonymous HTTP request to fetch the object which does exist. We need to return AccessDenied.
-	response, err = http.Get(getGetObjectURL(s.endPoint, bucketName, objectName))
+	response, err = client.Get(getGetObjectURL(s.endPoint, bucketName, objectName))
 	c.Assert(err, IsNil)
 	// assert the http response status code.
 	verifyError(c, response, "AccessDenied", "Access Denied.", http.StatusForbidden)
@@ -594,10 +669,10 @@ func (s *TestSuiteCommon) TestObjectGet(c *C) {
 	buffer := bytes.NewReader([]byte("hello world"))
 	// HTTP request to create the bucket.
 	request, err := newTestSignedRequest("PUT", getMakeBucketURL(s.endPoint, bucketName),
-		0, nil, s.accessKey, s.secretKey)
+		0, nil, s.accessKey, s.secretKey, s.signer)
 	c.Assert(err, IsNil)
 
-	client := http.Client{}
+	client := http.Client{Transport: s.transport}
 	// execute the make bucket http request.
 	response, err := client.Do(request)
 	c.Assert(err, IsNil)
@@ -607,10 +682,10 @@ func (s *TestSuiteCommon) TestObjectGet(c *C) {
 	objectName := "testObject"
 	// create HTTP request to upload the object.
 	request, err = newTestSignedRequest("PUT", getPutObjectURL(s.endPoint, bucketName, objectName),
-		int64(buffer.Len()), buffer, s.accessKey, s.secretKey)
+		int64(buffer.Len()), buffer, s.accessKey, s.secretKey, s.signer)
 	c.Assert(err, IsNil)
 
-	client = http.Client{}
+	client = http.Client{Transport: s.transport}
 	// execute the HTTP request to upload the object.
 	response, err = client.Do(request)
 	c.Assert(err, IsNil)
@@ -618,17 +693,17 @@ func (s *TestSuiteCommon) TestObjectGet(c *C) {
 	c.Assert(response.StatusCode, Equals, http.StatusOK)
 	// concurrently reading the object, safety check for races.
 	var wg sync.WaitGroup
-	for i := 0; i < ConcurrencyLevel; i++ {
+	for i := 0; i < testConcurrencyLevel; i++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
 			// HTTP request to create the bucket.
 			// create HTTP request to fetch the object.
 			getRequest, err := newTestSignedRequest("GET", getGetObjectURL(s.endPoint, bucketName, objectName),
-				0, nil, s.accessKey, s.secretKey)
+				0, nil, s.accessKey, s.secretKey, s.signer)
 			c.Assert(err, IsNil)
 
-			reqClient := http.Client{}
+			reqClient := http.Client{Transport: s.transport}
 			// execute the http request to fetch the object.
 			getResponse, err := reqClient.Do(getRequest)
 			c.Assert(err, IsNil)
@@ -653,10 +728,10 @@ func (s *TestSuiteCommon) TestMultipleObjects(c *C) {
 	bucketName := getRandomBucketName()
 	// HTTP request to create the bucket.
 	request, err := newTestSignedRequest("PUT", getMakeBucketURL(s.endPoint, bucketName),
-		0, nil, s.accessKey, s.secretKey)
+		0, nil, s.accessKey, s.secretKey, s.signer)
 	c.Assert(err, IsNil)
 
-	client := http.Client{}
+	client := http.Client{Transport: s.transport}
 	// execute the HTTP request to create the bucket.
 	response, err := client.Do(request)
 	c.Assert(err, IsNil)
@@ -666,10 +741,10 @@ func (s *TestSuiteCommon) TestMultipleObjects(c *C) {
 	// expected to fail, error response asserted for expected error values later.
 	objectName := "testObject"
 	request, err = newTestSignedRequest("GET", getGetObjectURL(s.endPoint, bucketName, objectName),
-		0, nil, s.accessKey, s.secretKey)
+		0, nil, s.accessKey, s.secretKey, s.signer)
 	c.Assert(err, IsNil)
 
-	client = http.Client{}
+	client = http.Client{Transport: s.transport}
 	// execute the HTTP request.
 	response, err = client.Do(request)
 	c.Assert(err, IsNil)
@@ -681,10 +756,10 @@ func (s *TestSuiteCommon) TestMultipleObjects(c *C) {
 	buffer1 := bytes.NewReader([]byte("hello one"))
 	// create HTTP request for the object upload.
 	request, err = newTestSignedRequest("PUT", getPutObjectURL(s.endPoint, bucketName, objectName),
-		int64(buffer1.Len()), buffer1, s.accessKey, s.secretKey)
+		int64(buffer1.Len()), buffer1, s.accessKey, s.secretKey, s.signer)
 	c.Assert(err, IsNil)
 
-	client = http.Client{}
+	client = http.Client{Transport: s.transport}
 	// execute the HTTP request for object upload.
 	response, err = client.Do(request)
 	c.Assert(err, IsNil)
@@ -693,10 +768,10 @@ func (s *TestSuiteCommon) TestMultipleObjects(c *C) {
 
 	// create HTTP request to fetch the object which was uploaded above.
 	request, err = newTestSignedRequest("GET", getGetObjectURL(s.endPoint, bucketName, objectName),
-		0, nil, s.accessKey, s.secretKey)
+		0, nil, s.accessKey, s.secretKey, s.signer)
 	c.Assert(err, IsNil)
 
-	client = http.Client{}
+	client = http.Client{Transport: s.transport}
 	// execute the HTTP request.
 	response, err = client.Do(request)
 	c.Assert(err, IsNil)
@@ -713,10 +788,10 @@ func (s *TestSuiteCommon) TestMultipleObjects(c *C) {
 	buffer2 := bytes.NewReader([]byte("hello two"))
 	objectName = "testObject2"
 	request, err = newTestSignedRequest("PUT", getPutObjectURL(s.endPoint, bucketName, objectName),
-		int64(buffer2.Len()), buffer2, s.accessKey, s.secretKey)
+		int64(buffer2.Len()), buffer2, s.accessKey, s.secretKey, s.signer)
 	c.Assert(err, IsNil)
 
-	client = http.Client{}
+	client = http.Client{Transport: s.transport}
 	// execute the HTTP request for object upload.
 	response, err = client.Do(request)
 	c.Assert(err, IsNil)
@@ -724,10 +799,10 @@ func (s *TestSuiteCommon) TestMultipleObjects(c *C) {
 	c.Assert(response.StatusCode, Equals, http.StatusOK)
 	// fetch the object which was uploaded above.
 	request, err = newTestSignedRequest("GET", getGetObjectURL(s.endPoint, bucketName, objectName),
-		0, nil, s.accessKey, s.secretKey)
+		0, nil, s.accessKey, s.secretKey, s.signer)
 	c.Assert(err, IsNil)
 
-	client = http.Client{}
+	client = http.Client{Transport: s.transport}
 	// execute the HTTP request to fetch the object.
 	response, err = client.Do(request)
 	c.Assert(err, IsNil)
@@ -743,10 +818,10 @@ func (s *TestSuiteCommon) TestMultipleObjects(c *C) {
 	buffer3 := bytes.NewReader([]byte("hello three"))
 	objectName = "testObject3"
 	request, err = newTestSignedRequest("PUT", getPutObjectURL(s.endPoint, bucketName, objectName),
-		int64(buffer3.Len()), buffer3, s.accessKey, s.secretKey)
+		int64(buffer3.Len()), buffer3, s.accessKey, s.secretKey, s.signer)
 	c.Assert(err, IsNil)
 
-	client = http.Client{}
+	client = http.Client{Transport: s.transport}
 	// execute HTTP request.
 	response, err = client.Do(request)
 	c.Assert(err, IsNil)
@@ -755,10 +830,10 @@ func (s *TestSuiteCommon) TestMultipleObjects(c *C) {
 
 	// fetch the object which was uploaded above.
 	request, err = newTestSignedRequest("GET", getPutObjectURL(s.endPoint, bucketName, objectName),
-		0, nil, s.accessKey, s.secretKey)
+		0, nil, s.accessKey, s.secretKey, s.signer)
 	c.Assert(err, IsNil)
 
-	client = http.Client{}
+	client = http.Client{Transport: s.transport}
 	response, err = client.Do(request)
 	c.Assert(err, IsNil)
 	c.Assert(response.StatusCode, Equals, http.StatusOK)
@@ -774,10 +849,10 @@ func (s *TestSuiteCommon) TestNotImplemented(c *C) {
 	// Generate a random bucket name.
 	bucketName := getRandomBucketName()
 	request, err := newTestSignedRequest("GET", s.endPoint+"/"+bucketName+"/object?policy",
-		0, nil, s.accessKey, s.secretKey)
+		0, nil, s.accessKey, s.secretKey, s.signer)
 	c.Assert(err, IsNil)
 
-	client := http.Client{}
+	client := http.Client{Transport: s.transport}
 	response, err := client.Do(request)
 	c.Assert(err, IsNil)
 	c.Assert(response.StatusCode, Equals, http.StatusNotImplemented)
@@ -789,10 +864,10 @@ func (s *TestSuiteCommon) TestHeader(c *C) {
 	bucketName := getRandomBucketName()
 	// obtain HTTP request to fetch an object from non-existent bucket/object.
 	request, err := newTestSignedRequest("GET", getGetObjectURL(s.endPoint, bucketName, "testObject"),
-		0, nil, s.accessKey, s.secretKey)
+		0, nil, s.accessKey, s.secretKey, s.signer)
 	c.Assert(err, IsNil)
 
-	client := http.Client{}
+	client := http.Client{Transport: s.transport}
 	response, err := client.Do(request)
 	c.Assert(err, IsNil)
 	// asserting for the expected error response.
@@ -807,16 +882,16 @@ func (s *TestSuiteCommon) TestPutBucket(c *C) {
 	// The purpose this block is not to check for correctness of functionality
 	// Run the test with -race flag to utilize this
 	var wg sync.WaitGroup
-	for i := 0; i < ConcurrencyLevel; i++ {
+	for i := 0; i < testConcurrencyLevel; i++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
 			// HTTP request to create the bucket.
 			request, err := newTestSignedRequest("PUT", getMakeBucketURL(s.endPoint, bucketName),
-				0, nil, s.accessKey, s.secretKey)
+				0, nil, s.accessKey, s.secretKey, s.signer)
 			c.Assert(err, IsNil)
 
-			client := http.Client{}
+			client := http.Client{Transport: s.transport}
 			response, err := client.Do(request)
 			if err != nil {
 				c.Fatalf("Put bucket Failed: <ERROR> %s", err)
@@ -830,10 +905,10 @@ func (s *TestSuiteCommon) TestPutBucket(c *C) {
 	//Block 2: testing for correctness of the functionality
 	// HTTP request to create the bucket.
 	request, err := newTestSignedRequest("PUT", getMakeBucketURL(s.endPoint, bucketName),
-		0, nil, s.accessKey, s.secretKey)
+		0, nil, s.accessKey, s.secretKey, s.signer)
 	c.Assert(err, IsNil)
 
-	client := http.Client{}
+	client := http.Client{Transport: s.transport}
 	response, err := client.Do(request)
 	c.Assert(err, IsNil)
 	c.Assert(response.StatusCode, Equals, http.StatusOK)
@@ -844,29 +919,33 @@ func (s *TestSuiteCommon) TestPutBucket(c *C) {
 // The following is the test flow.
 // 1. Create bucket.
 // 2. Insert Object.
-// 3. Use "X-Amz-Copy-Source" header to copy the previously inserted object.
+// 3. Use "X-Amz-Copy-Source" header to copy the previously created object.
 // 4. Validate the content of copied object.
 func (s *TestSuiteCommon) TestCopyObject(c *C) {
 	// generate a random bucket name.
 	bucketName := getRandomBucketName()
 	// HTTP request to create the bucket.
 	request, err := newTestSignedRequest("PUT", getMakeBucketURL(s.endPoint, bucketName),
-		0, nil, s.accessKey, s.secretKey)
+		0, nil, s.accessKey, s.secretKey, s.signer)
 	c.Assert(err, IsNil)
 
-	client := http.Client{}
+	client := http.Client{Transport: s.transport}
 	// execute the HTTP request to create bucket.
 	response, err := client.Do(request)
 	c.Assert(err, IsNil)
 	c.Assert(response.StatusCode, Equals, http.StatusOK)
 
-	// content for the object to be inserted.
+	// content for the object to be created.
 	buffer1 := bytes.NewReader([]byte("hello world"))
 	objectName := "testObject"
 	// create HTTP request for object upload.
 	request, err = newTestSignedRequest("PUT", getPutObjectURL(s.endPoint, bucketName, objectName),
-		int64(buffer1.Len()), buffer1, s.accessKey, s.secretKey)
+		int64(buffer1.Len()), buffer1, s.accessKey, s.secretKey, s.signer)
 	request.Header.Set("Content-Type", "application/json")
+	if s.signer == signerV2 {
+		c.Assert(err, IsNil)
+		err = signRequestV2(request, s.accessKey, s.secretKey)
+	}
 	c.Assert(err, IsNil)
 	// execute the HTTP request for object upload.
 	response, err = client.Do(request)
@@ -880,7 +959,11 @@ func (s *TestSuiteCommon) TestCopyObject(c *C) {
 	c.Assert(err, IsNil)
 	// setting the "X-Amz-Copy-Source" to allow copying the content of previously uploaded object.
 	request.Header.Set("X-Amz-Copy-Source", url.QueryEscape("/"+bucketName+"/"+objectName))
-	err = signRequest(request, s.accessKey, s.secretKey)
+	if s.signer == signerV4 {
+		err = signRequestV4(request, s.accessKey, s.secretKey)
+	} else {
+		err = signRequestV2(request, s.accessKey, s.secretKey)
+	}
 	c.Assert(err, IsNil)
 	// execute the HTTP request.
 	// the content is expected to have the content of previous disk.
@@ -890,7 +973,7 @@ func (s *TestSuiteCommon) TestCopyObject(c *C) {
 
 	// creating HTTP request to fetch the previously uploaded object.
 	request, err = newTestSignedRequest("GET", getGetObjectURL(s.endPoint, bucketName, objectName2),
-		0, nil, s.accessKey, s.secretKey)
+		0, nil, s.accessKey, s.secretKey, s.signer)
 	c.Assert(err, IsNil)
 	// executing the HTTP request.
 	response, err = client.Do(request)
@@ -910,10 +993,10 @@ func (s *TestSuiteCommon) TestPutObject(c *C) {
 	bucketName := getRandomBucketName()
 	// HTTP request to create the bucket.
 	request, err := newTestSignedRequest("PUT", getMakeBucketURL(s.endPoint, bucketName),
-		0, nil, s.accessKey, s.secretKey)
+		0, nil, s.accessKey, s.secretKey, s.signer)
 	c.Assert(err, IsNil)
 
-	client := http.Client{}
+	client := http.Client{Transport: s.transport}
 	// execute the HTTP request to create bucket.
 	response, err := client.Do(request)
 	c.Assert(err, IsNil)
@@ -924,7 +1007,7 @@ func (s *TestSuiteCommon) TestPutObject(c *C) {
 	objectName := "testObject"
 	// creating HTTP request for object upload.
 	request, err = newTestSignedRequest("PUT", getPutObjectURL(s.endPoint, bucketName, objectName),
-		int64(buffer1.Len()), buffer1, s.accessKey, s.secretKey)
+		int64(buffer1.Len()), buffer1, s.accessKey, s.secretKey, s.signer)
 	c.Assert(err, IsNil)
 	// execute the HTTP request for object upload.
 	response, err = client.Do(request)
@@ -933,7 +1016,7 @@ func (s *TestSuiteCommon) TestPutObject(c *C) {
 
 	// fetch the object back and verify its contents.
 	request, err = newTestSignedRequest("GET", getGetObjectURL(s.endPoint, bucketName, objectName),
-		0, nil, s.accessKey, s.secretKey)
+		0, nil, s.accessKey, s.secretKey, s.signer)
 	c.Assert(err, IsNil)
 	// execute the HTTP request to fetch the object.
 	response, err = client.Do(request)
@@ -956,10 +1039,10 @@ func (s *TestSuiteCommon) TestPutObject(c *C) {
 func (s *TestSuiteCommon) TestListBuckets(c *C) {
 	// create HTTP request for listing buckets.
 	request, err := newTestSignedRequest("GET", getListBucketURL(s.endPoint),
-		0, nil, s.accessKey, s.secretKey)
+		0, nil, s.accessKey, s.secretKey, s.signer)
 	c.Assert(err, IsNil)
 
-	client := http.Client{}
+	client := http.Client{Transport: s.transport}
 	// execute the HTTP request to list buckets.
 	response, err := client.Do(request)
 	c.Assert(err, IsNil)
@@ -979,10 +1062,10 @@ func (s *TestSuiteCommon) TestValidateSignature(c *C) {
 	bucketName := getRandomBucketName()
 	// HTTP request to create the bucket.
 	request, err := newTestSignedRequest("PUT", getMakeBucketURL(s.endPoint, bucketName),
-		0, nil, s.accessKey, s.secretKey)
+		0, nil, s.accessKey, s.secretKey, s.signer)
 	c.Assert(err, IsNil)
 
-	client := http.Client{}
+	client := http.Client{Transport: s.transport}
 	// Execute the HTTP request to create bucket.
 	response, err := client.Do(request)
 	c.Assert(err, IsNil)
@@ -994,7 +1077,7 @@ func (s *TestSuiteCommon) TestValidateSignature(c *C) {
 
 	// Create new HTTP request with incorrect secretKey to generate an incorrect signature.
 	secretKey := s.secretKey + "a"
-	request, err = newTestSignedRequest("PUT", getPutObjectURL(s.endPoint, bucketName, objName), 0, nil, s.accessKey, secretKey)
+	request, err = newTestSignedRequest("PUT", getPutObjectURL(s.endPoint, bucketName, objName), 0, nil, s.accessKey, secretKey, s.signer)
 	c.Assert(err, IsNil)
 	response, err = client.Do(request)
 	c.Assert(err, IsNil)
@@ -1007,10 +1090,10 @@ func (s *TestSuiteCommon) TestSHA256Mismatch(c *C) {
 	bucketName := getRandomBucketName()
 	// HTTP request to create the bucket.
 	request, err := newTestSignedRequest("PUT", getMakeBucketURL(s.endPoint, bucketName),
-		0, nil, s.accessKey, s.secretKey)
+		0, nil, s.accessKey, s.secretKey, s.signer)
 	c.Assert(err, IsNil)
 
-	client := http.Client{}
+	client := http.Client{Transport: s.transport}
 	// Execute the HTTP request to create bucket.
 	response, err := client.Do(request)
 	c.Assert(err, IsNil)
@@ -1021,16 +1104,19 @@ func (s *TestSuiteCommon) TestSHA256Mismatch(c *C) {
 	// Body is on purpose set to nil so that we get payload generated for empty bytes.
 
 	// Create new HTTP request with incorrect secretKey to generate an incorrect signature.
-	secretKey := s.secretKey + "a"
-	request, err = newTestSignedRequest("PUT", getPutObjectURL(s.endPoint, bucketName, objName), 0, nil, s.accessKey, secretKey)
-	c.Assert(request.Header.Get("x-amz-content-sha256"), Equals, "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
+	request, err = newTestSignedRequest("PUT", getPutObjectURL(s.endPoint, bucketName, objName), 0, nil, s.accessKey, s.secretKey, s.signer)
+	if s.signer == signerV4 {
+		c.Assert(request.Header.Get("x-amz-content-sha256"), Equals, "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
+	}
 	// Set the body to generate signature mismatch.
 	request.Body = ioutil.NopCloser(bytes.NewReader([]byte("Hello, World")))
 	c.Assert(err, IsNil)
 	// execute the HTTP request.
 	response, err = client.Do(request)
 	c.Assert(err, IsNil)
-	verifyError(c, response, "XAmzContentSHA256Mismatch", "The provided 'x-amz-content-sha256' header does not match what was computed.", http.StatusBadRequest)
+	if s.signer == signerV4 {
+		verifyError(c, response, "XAmzContentSHA256Mismatch", "The provided 'x-amz-content-sha256' header does not match what was computed.", http.StatusBadRequest)
+	}
 }
 
 // TestNotBeAbleToCreateObjectInNonexistentBucket - Validates the error response
@@ -1040,10 +1126,10 @@ func (s *TestSuiteCommon) TestPutObjectLongName(c *C) {
 	bucketName := getRandomBucketName()
 	// HTTP request to create the bucket.
 	request, err := newTestSignedRequest("PUT", getMakeBucketURL(s.endPoint, bucketName),
-		0, nil, s.accessKey, s.secretKey)
+		0, nil, s.accessKey, s.secretKey, s.signer)
 	c.Assert(err, IsNil)
 
-	client := http.Client{}
+	client := http.Client{Transport: s.transport}
 	// Execute the HTTP request to create bucket.
 	response, err := client.Do(request)
 	c.Assert(err, IsNil)
@@ -1054,7 +1140,7 @@ func (s *TestSuiteCommon) TestPutObjectLongName(c *C) {
 	longObjName := fmt.Sprintf("%0255d/%0255d/%0255d", 1, 1, 1)
 	// create new HTTP request to insert the object.
 	request, err = newTestSignedRequest("PUT", getPutObjectURL(s.endPoint, bucketName, longObjName),
-		int64(buffer.Len()), buffer, s.accessKey, s.secretKey)
+		int64(buffer.Len()), buffer, s.accessKey, s.secretKey, s.signer)
 	c.Assert(err, IsNil)
 	// execute the HTTP request.
 	response, err = client.Do(request)
@@ -1064,7 +1150,7 @@ func (s *TestSuiteCommon) TestPutObjectLongName(c *C) {
 	longObjName = fmt.Sprintf("%0256d", 1)
 	buffer = bytes.NewReader([]byte("hello world"))
 	request, err = newTestSignedRequest("PUT", getPutObjectURL(s.endPoint, bucketName, longObjName),
-		int64(buffer.Len()), buffer, s.accessKey, s.secretKey)
+		int64(buffer.Len()), buffer, s.accessKey, s.secretKey, s.signer)
 	c.Assert(err, IsNil)
 
 	response, err = client.Do(request)
@@ -1083,10 +1169,10 @@ func (s *TestSuiteCommon) TestNotBeAbleToCreateObjectInNonexistentBucket(c *C) {
 	// preparing for upload by generating the upload URL.
 	objectName := "test-object"
 	request, err := newTestSignedRequest("PUT", getPutObjectURL(s.endPoint, bucketName, objectName),
-		int64(buffer1.Len()), buffer1, s.accessKey, s.secretKey)
+		int64(buffer1.Len()), buffer1, s.accessKey, s.secretKey, s.signer)
 	c.Assert(err, IsNil)
 
-	client := http.Client{}
+	client := http.Client{Transport: s.transport}
 	// Execute the HTTP request.
 	response, err := client.Do(request)
 	c.Assert(err, IsNil)
@@ -1105,10 +1191,10 @@ func (s *TestSuiteCommon) TestHeadOnObjectLastModified(c *C) {
 	bucketName := getRandomBucketName()
 	// HTTP request to create the bucket.
 	request, err := newTestSignedRequest("PUT", getMakeBucketURL(s.endPoint, bucketName),
-		0, nil, s.accessKey, s.secretKey)
+		0, nil, s.accessKey, s.secretKey, s.signer)
 	c.Assert(err, IsNil)
 
-	client := http.Client{}
+	client := http.Client{Transport: s.transport}
 	// execute the HTTP request to create bucket.
 	response, err := client.Do(request)
 	c.Assert(err, IsNil)
@@ -1120,7 +1206,7 @@ func (s *TestSuiteCommon) TestHeadOnObjectLastModified(c *C) {
 	buffer1 := bytes.NewReader([]byte("hello world"))
 	// obtaining URL for uploading the object.
 	request, err = newTestSignedRequest("PUT", getPutObjectURL(s.endPoint, bucketName, objectName),
-		int64(buffer1.Len()), buffer1, s.accessKey, s.secretKey)
+		int64(buffer1.Len()), buffer1, s.accessKey, s.secretKey, s.signer)
 	c.Assert(err, IsNil)
 
 	// executing the HTTP request to download the object.
@@ -1129,7 +1215,7 @@ func (s *TestSuiteCommon) TestHeadOnObjectLastModified(c *C) {
 	c.Assert(response.StatusCode, Equals, http.StatusOK)
 	// make HTTP request to obtain object info.
 	request, err = newTestSignedRequest("HEAD", getHeadObjectURL(s.endPoint, bucketName, objectName),
-		0, nil, s.accessKey, s.secretKey)
+		0, nil, s.accessKey, s.secretKey, s.signer)
 	c.Assert(err, IsNil)
 	// execute the HTTP request.
 	response, err = client.Do(request)
@@ -1147,7 +1233,7 @@ func (s *TestSuiteCommon) TestHeadOnObjectLastModified(c *C) {
 	// But this time set the "If-Modified-Since" header to be 10 minute more than the actual
 	// last modified time of the object.
 	request, err = newTestSignedRequest("HEAD", getHeadObjectURL(s.endPoint, bucketName, objectName),
-		0, nil, s.accessKey, s.secretKey)
+		0, nil, s.accessKey, s.secretKey, s.signer)
 	c.Assert(err, IsNil)
 	request.Header.Set("If-Modified-Since", t.Add(10*time.Minute).UTC().Format(http.TimeFormat))
 	response, err = client.Do(request)
@@ -1160,7 +1246,7 @@ func (s *TestSuiteCommon) TestHeadOnObjectLastModified(c *C) {
 	// This time setting "If-Unmodified-Since" to a time after the object is modified.
 	// As documented above, expecting http.StatusPreconditionFailed.
 	request, err = newTestSignedRequest("HEAD", getHeadObjectURL(s.endPoint, bucketName, objectName),
-		0, nil, s.accessKey, s.secretKey)
+		0, nil, s.accessKey, s.secretKey, s.signer)
 	c.Assert(err, IsNil)
 	request.Header.Set("If-Unmodified-Since", t.Add(-10*time.Minute).UTC().Format(http.TimeFormat))
 	response, err = client.Do(request)
@@ -1175,17 +1261,17 @@ func (s *TestSuiteCommon) TestHeadOnBucket(c *C) {
 	bucketName := getRandomBucketName()
 	// HTTP request to create the bucket.
 	request, err := newTestSignedRequest("PUT", getHEADBucketURL(s.endPoint, bucketName),
-		0, nil, s.accessKey, s.secretKey)
+		0, nil, s.accessKey, s.secretKey, s.signer)
 	c.Assert(err, IsNil)
 
-	client := http.Client{}
+	client := http.Client{Transport: s.transport}
 	// execute the HTTP request to create bucket.
 	response, err := client.Do(request)
 	c.Assert(err, IsNil)
 	c.Assert(response.StatusCode, Equals, http.StatusOK)
 	// make HEAD request on the bucket.
 	request, err = newTestSignedRequest("HEAD", getHEADBucketURL(s.endPoint, bucketName),
-		0, nil, s.accessKey, s.secretKey)
+		0, nil, s.accessKey, s.secretKey, s.signer)
 	c.Assert(err, IsNil)
 	// execute the HTTP request.
 	response, err = client.Do(request)
@@ -1201,10 +1287,10 @@ func (s *TestSuiteCommon) TestContentTypePersists(c *C) {
 	bucketName := getRandomBucketName()
 	// HTTP request to create the bucket.
 	request, err := newTestSignedRequest("PUT", getMakeBucketURL(s.endPoint, bucketName),
-		0, nil, s.accessKey, s.secretKey)
+		0, nil, s.accessKey, s.secretKey, s.signer)
 	c.Assert(err, IsNil)
 
-	client := http.Client{}
+	client := http.Client{Transport: s.transport}
 	// execute the HTTP request to create bucket.
 	response, err := client.Do(request)
 	c.Assert(err, IsNil)
@@ -1216,11 +1302,15 @@ func (s *TestSuiteCommon) TestContentTypePersists(c *C) {
 	objectName := "test-object.png"
 	// constructing HTTP request for object upload.
 	request, err = newTestSignedRequest("PUT", getPutObjectURL(s.endPoint, bucketName, objectName),
-		int64(buffer1.Len()), buffer1, s.accessKey, s.secretKey)
+		int64(buffer1.Len()), buffer1, s.accessKey, s.secretKey, s.signer)
 	c.Assert(err, IsNil)
 	request.Header.Set("Content-Type", "image/png")
+	if s.signer == signerV2 {
+		err = signRequestV2(request, s.accessKey, s.secretKey)
+		c.Assert(err, IsNil)
+	}
 
-	client = http.Client{}
+	client = http.Client{Transport: s.transport}
 	// execute the HTTP request for object upload.
 	response, err = client.Do(request)
 	c.Assert(err, IsNil)
@@ -1228,7 +1318,7 @@ func (s *TestSuiteCommon) TestContentTypePersists(c *C) {
 
 	// Fetching the object info using HEAD request for the object which was uploaded above.
 	request, err = newTestSignedRequest("HEAD", getHeadObjectURL(s.endPoint, bucketName, objectName),
-		0, nil, s.accessKey, s.secretKey)
+		0, nil, s.accessKey, s.secretKey, s.signer)
 	c.Assert(err, IsNil)
 
 	// Execute the HTTP request.
@@ -1239,10 +1329,10 @@ func (s *TestSuiteCommon) TestContentTypePersists(c *C) {
 
 	// Fetching the object itself and then verify the Content-Type header.
 	request, err = newTestSignedRequest("GET", getGetObjectURL(s.endPoint, bucketName, objectName),
-		0, nil, s.accessKey, s.secretKey)
+		0, nil, s.accessKey, s.secretKey, s.signer)
 	c.Assert(err, IsNil)
 
-	client = http.Client{}
+	client = http.Client{Transport: s.transport}
 	// Execute the HTTP to fetch the object.
 	response, err = client.Do(request)
 	c.Assert(err, IsNil)
@@ -1254,10 +1344,14 @@ func (s *TestSuiteCommon) TestContentTypePersists(c *C) {
 	objectName = "test-object.json"
 	buffer2 := bytes.NewReader([]byte("hello world"))
 	request, err = newTestSignedRequest("PUT", getPutObjectURL(s.endPoint, bucketName, objectName),
-		int64(buffer2.Len()), buffer2, s.accessKey, s.secretKey)
+		int64(buffer2.Len()), buffer2, s.accessKey, s.secretKey, s.signer)
 	c.Assert(err, IsNil)
 	// setting the request header to be application/json.
 	request.Header.Set("Content-Type", "application/json")
+	if s.signer == signerV2 {
+		err = signRequestV2(request, s.accessKey, s.secretKey)
+		c.Assert(err, IsNil)
+	}
 
 	// Execute the HTTP request to upload the object.
 	response, err = client.Do(request)
@@ -1266,7 +1360,7 @@ func (s *TestSuiteCommon) TestContentTypePersists(c *C) {
 
 	// Obtain the info of the object which was uploaded above using HEAD request.
 	request, err = newTestSignedRequest("HEAD", getHeadObjectURL(s.endPoint, bucketName, objectName),
-		0, nil, s.accessKey, s.secretKey)
+		0, nil, s.accessKey, s.secretKey, s.signer)
 	c.Assert(err, IsNil)
 	// Execute the HTTP request.
 	response, err = client.Do(request)
@@ -1276,7 +1370,7 @@ func (s *TestSuiteCommon) TestContentTypePersists(c *C) {
 
 	// Fetch the object and assert whether the Content-Type header persists.
 	request, err = newTestSignedRequest("GET", getGetObjectURL(s.endPoint, bucketName, objectName),
-		0, nil, s.accessKey, s.secretKey)
+		0, nil, s.accessKey, s.secretKey, s.signer)
 	c.Assert(err, IsNil)
 
 	// Execute the HTTP request.
@@ -1293,31 +1387,31 @@ func (s *TestSuiteCommon) TestPartialContent(c *C) {
 	bucketName := getRandomBucketName()
 
 	request, err := newTestSignedRequest("PUT", getMakeBucketURL(s.endPoint, bucketName),
-		0, nil, s.accessKey, s.secretKey)
+		0, nil, s.accessKey, s.secretKey, s.signer)
 	c.Assert(err, IsNil)
 
-	client := http.Client{}
+	client := http.Client{Transport: s.transport}
 	response, err := client.Do(request)
 	c.Assert(err, IsNil)
 	c.Assert(response.StatusCode, Equals, http.StatusOK)
 
 	buffer1 := bytes.NewReader([]byte("Hello World"))
 	request, err = newTestSignedRequest("PUT", getPutObjectURL(s.endPoint, bucketName, "bar"),
-		int64(buffer1.Len()), buffer1, s.accessKey, s.secretKey)
+		int64(buffer1.Len()), buffer1, s.accessKey, s.secretKey, s.signer)
 	c.Assert(err, IsNil)
 
-	client = http.Client{}
+	client = http.Client{Transport: s.transport}
 	response, err = client.Do(request)
 	c.Assert(err, IsNil)
 	c.Assert(response.StatusCode, Equals, http.StatusOK)
 
 	// Prepare request
 	request, err = newTestSignedRequest("GET", getGetObjectURL(s.endPoint, bucketName, "bar"),
-		0, nil, s.accessKey, s.secretKey)
+		0, nil, s.accessKey, s.secretKey, s.signer)
 	c.Assert(err, IsNil)
 	request.Header.Add("Range", "bytes=6-7")
 
-	client = http.Client{}
+	client = http.Client{Transport: s.transport}
 	response, err = client.Do(request)
 	c.Assert(err, IsNil)
 	c.Assert(response.StatusCode, Equals, http.StatusPartialContent)
@@ -1334,10 +1428,10 @@ func (s *TestSuiteCommon) TestListObjectsHandler(c *C) {
 	bucketName := getRandomBucketName()
 	// HTTP request to create the bucket.
 	request, err := newTestSignedRequest("PUT", getMakeBucketURL(s.endPoint, bucketName),
-		0, nil, s.accessKey, s.secretKey)
+		0, nil, s.accessKey, s.secretKey, s.signer)
 	c.Assert(err, IsNil)
 
-	client := http.Client{}
+	client := http.Client{Transport: s.transport}
 	// execute the HTTP request to create bucket.
 	response, err := client.Do(request)
 	c.Assert(err, IsNil)
@@ -1345,52 +1439,56 @@ func (s *TestSuiteCommon) TestListObjectsHandler(c *C) {
 
 	buffer1 := bytes.NewReader([]byte("Hello World"))
 	request, err = newTestSignedRequest("PUT", getPutObjectURL(s.endPoint, bucketName, "bar"),
-		int64(buffer1.Len()), buffer1, s.accessKey, s.secretKey)
+		int64(buffer1.Len()), buffer1, s.accessKey, s.secretKey, s.signer)
 	c.Assert(err, IsNil)
 
-	client = http.Client{}
+	client = http.Client{Transport: s.transport}
 	response, err = client.Do(request)
 	c.Assert(err, IsNil)
 	c.Assert(response.StatusCode, Equals, http.StatusOK)
 
 	// create listObjectsV1 request with valid parameters
 	request, err = newTestSignedRequest("GET", getListObjectsV1URL(s.endPoint, bucketName, "1000"),
-		0, nil, s.accessKey, s.secretKey)
+		0, nil, s.accessKey, s.secretKey, s.signer)
 	c.Assert(err, IsNil)
-	client = http.Client{}
+	client = http.Client{Transport: s.transport}
 	// execute the HTTP request.
 	response, err = client.Do(request)
 	c.Assert(err, IsNil)
 	c.Assert(response.StatusCode, Equals, http.StatusOK)
 
 	getContent, err := ioutil.ReadAll(response.Body)
+	c.Assert(err, IsNil)
 	c.Assert(strings.Contains(string(getContent), "<Key>bar</Key>"), Equals, true)
 
 	// create listObjectsV2 request with valid parameters
 	request, err = newTestSignedRequest("GET", getListObjectsV2URL(s.endPoint, bucketName, "1000", ""),
-		0, nil, s.accessKey, s.secretKey)
+		0, nil, s.accessKey, s.secretKey, s.signer)
 	c.Assert(err, IsNil)
-	client = http.Client{}
+	client = http.Client{Transport: s.transport}
 	// execute the HTTP request.
 	response, err = client.Do(request)
 	c.Assert(err, IsNil)
 	c.Assert(response.StatusCode, Equals, http.StatusOK)
 
 	getContent, err = ioutil.ReadAll(response.Body)
+	c.Assert(err, IsNil)
 	c.Assert(strings.Contains(string(getContent), "<Key>bar</Key>"), Equals, true)
 	c.Assert(strings.Contains(string(getContent), "<Owner><ID></ID><DisplayName></DisplayName></Owner>"), Equals, true)
 
 	// create listObjectsV2 request with valid parameters and fetch-owner activated
 	request, err = newTestSignedRequest("GET", getListObjectsV2URL(s.endPoint, bucketName, "1000", "true"),
-		0, nil, s.accessKey, s.secretKey)
+		0, nil, s.accessKey, s.secretKey, s.signer)
 	c.Assert(err, IsNil)
-	client = http.Client{}
+	client = http.Client{Transport: s.transport}
 	// execute the HTTP request.
 	response, err = client.Do(request)
 	c.Assert(err, IsNil)
 	c.Assert(response.StatusCode, Equals, http.StatusOK)
 
 	getContent, err = ioutil.ReadAll(response.Body)
+	c.Assert(err, IsNil)
+
 	c.Assert(strings.Contains(string(getContent), "<Key>bar</Key>"), Equals, true)
 	c.Assert(strings.Contains(string(getContent), "<Owner><ID>minio</ID><DisplayName>minio</DisplayName></Owner>"), Equals, true)
 
@@ -1403,10 +1501,10 @@ func (s *TestSuiteCommon) TestListObjectsHandlerErrors(c *C) {
 	bucketName := getRandomBucketName()
 	// HTTP request to create the bucket.
 	request, err := newTestSignedRequest("PUT", getMakeBucketURL(s.endPoint, bucketName),
-		0, nil, s.accessKey, s.secretKey)
+		0, nil, s.accessKey, s.secretKey, s.signer)
 	c.Assert(err, IsNil)
 
-	client := http.Client{}
+	client := http.Client{Transport: s.transport}
 	// execute the HTTP request to create bucket.
 	response, err := client.Do(request)
 	c.Assert(err, IsNil)
@@ -1414,9 +1512,9 @@ func (s *TestSuiteCommon) TestListObjectsHandlerErrors(c *C) {
 
 	// create listObjectsV1 request with invalid value of max-keys parameter. max-keys is set to -2.
 	request, err = newTestSignedRequest("GET", getListObjectsV1URL(s.endPoint, bucketName, "-2"),
-		0, nil, s.accessKey, s.secretKey)
+		0, nil, s.accessKey, s.secretKey, s.signer)
 	c.Assert(err, IsNil)
-	client = http.Client{}
+	client = http.Client{Transport: s.transport}
 	// execute the HTTP request.
 	response, err = client.Do(request)
 	c.Assert(err, IsNil)
@@ -1425,9 +1523,9 @@ func (s *TestSuiteCommon) TestListObjectsHandlerErrors(c *C) {
 
 	// create listObjectsV2 request with invalid value of max-keys parameter. max-keys is set to -2.
 	request, err = newTestSignedRequest("GET", getListObjectsV2URL(s.endPoint, bucketName, "-2", ""),
-		0, nil, s.accessKey, s.secretKey)
+		0, nil, s.accessKey, s.secretKey, s.signer)
 	c.Assert(err, IsNil)
-	client = http.Client{}
+	client = http.Client{Transport: s.transport}
 	// execute the HTTP request.
 	response, err = client.Do(request)
 	c.Assert(err, IsNil)
@@ -1444,20 +1542,20 @@ func (s *TestSuiteCommon) TestPutBucketErrors(c *C) {
 	// generating a HTTP request to create bucket.
 	// using invalid bucket name.
 	request, err := newTestSignedRequest("PUT", s.endPoint+"/putbucket-.",
-		0, nil, s.accessKey, s.secretKey)
+		0, nil, s.accessKey, s.secretKey, s.signer)
 	c.Assert(err, IsNil)
 
-	client := http.Client{}
+	client := http.Client{Transport: s.transport}
 	response, err := client.Do(request)
 	c.Assert(err, IsNil)
 	// expected to fail with error message "InvalidBucketName".
 	verifyError(c, response, "InvalidBucketName", "The specified bucket is not valid.", http.StatusBadRequest)
 	// HTTP request to create the bucket.
 	request, err = newTestSignedRequest("PUT", getMakeBucketURL(s.endPoint, bucketName),
-		0, nil, s.accessKey, s.secretKey)
+		0, nil, s.accessKey, s.secretKey, s.signer)
 	c.Assert(err, IsNil)
 
-	client = http.Client{}
+	client = http.Client{Transport: s.transport}
 	// execute the HTTP request to create bucket.
 	response, err = client.Do(request)
 	c.Assert(err, IsNil)
@@ -1465,7 +1563,7 @@ func (s *TestSuiteCommon) TestPutBucketErrors(c *C) {
 	// make HTTP request to create the same bucket again.
 	// expected to fail with error message "BucketAlreadyOwnedByYou".
 	request, err = newTestSignedRequest("PUT", getMakeBucketURL(s.endPoint, bucketName),
-		0, nil, s.accessKey, s.secretKey)
+		0, nil, s.accessKey, s.secretKey, s.signer)
 	c.Assert(err, IsNil)
 
 	response, err = client.Do(request)
@@ -1476,7 +1574,7 @@ func (s *TestSuiteCommon) TestPutBucketErrors(c *C) {
 	// request for ACL.
 	// Since Minio server doesn't support ACL's the request is expected to fail with  "NotImplemented" error message.
 	request, err = newTestSignedRequest("PUT", s.endPoint+"/"+bucketName+"?acl",
-		0, nil, s.accessKey, s.secretKey)
+		0, nil, s.accessKey, s.secretKey, s.signer)
 	c.Assert(err, IsNil)
 
 	response, err = client.Do(request)
@@ -1489,10 +1587,10 @@ func (s *TestSuiteCommon) TestGetObjectLarge10MiB(c *C) {
 	bucketName := getRandomBucketName()
 	// form HTTP reqest to create the bucket.
 	request, err := newTestSignedRequest("PUT", getMakeBucketURL(s.endPoint, bucketName),
-		0, nil, s.accessKey, s.secretKey)
+		0, nil, s.accessKey, s.secretKey, s.signer)
 	c.Assert(err, IsNil)
 
-	client := http.Client{}
+	client := http.Client{Transport: s.transport}
 	// execute the HTTP request to create the bucket.
 	response, err := client.Do(request)
 	c.Assert(err, IsNil)
@@ -1519,10 +1617,10 @@ func (s *TestSuiteCommon) TestGetObjectLarge10MiB(c *C) {
 	objectName := "test-big-object"
 	// create HTTP request for object upload.
 	request, err = newTestSignedRequest("PUT", getPutObjectURL(s.endPoint, bucketName, objectName),
-		int64(buf.Len()), buf, s.accessKey, s.secretKey)
+		int64(buf.Len()), buf, s.accessKey, s.secretKey, s.signer)
 	c.Assert(err, IsNil)
 
-	client = http.Client{}
+	client = http.Client{Transport: s.transport}
 	// execute the HTTP request.
 	response, err = client.Do(request)
 	c.Assert(err, IsNil)
@@ -1531,10 +1629,10 @@ func (s *TestSuiteCommon) TestGetObjectLarge10MiB(c *C) {
 
 	// prepare HTTP requests to download the object.
 	request, err = newTestSignedRequest("GET", getPutObjectURL(s.endPoint, bucketName, objectName),
-		0, nil, s.accessKey, s.secretKey)
+		0, nil, s.accessKey, s.secretKey, s.signer)
 	c.Assert(err, IsNil)
 
-	client = http.Client{}
+	client = http.Client{Transport: s.transport}
 	// execute the HTTP request to download the object.
 	response, err = client.Do(request)
 	c.Assert(err, IsNil)
@@ -1553,10 +1651,10 @@ func (s *TestSuiteCommon) TestGetObjectLarge11MiB(c *C) {
 	bucketName := getRandomBucketName()
 	// HTTP request to create the bucket.
 	request, err := newTestSignedRequest("PUT", getMakeBucketURL(s.endPoint, bucketName),
-		0, nil, s.accessKey, s.secretKey)
+		0, nil, s.accessKey, s.secretKey, s.signer)
 	c.Assert(err, IsNil)
 
-	client := http.Client{}
+	client := http.Client{Transport: s.transport}
 	// execute the HTTP request.
 	response, err := client.Do(request)
 	c.Assert(err, IsNil)
@@ -1577,17 +1675,17 @@ func (s *TestSuiteCommon) TestGetObjectLarge11MiB(c *C) {
 	for i := 0; i < 11*1024; i++ {
 		buffer.WriteString(fmt.Sprintf("[%05d] %s\n", i, line))
 	}
-	putMD5 := sumMD5(buffer.Bytes())
+	putMD5 := getMD5Hash(buffer.Bytes())
 
 	objectName := "test-11Mb-object"
 	// Put object
 	buf := bytes.NewReader(buffer.Bytes())
 	// create HTTP request foe object upload.
 	request, err = newTestSignedRequest("PUT", getPutObjectURL(s.endPoint, bucketName, objectName),
-		int64(buf.Len()), buf, s.accessKey, s.secretKey)
+		int64(buf.Len()), buf, s.accessKey, s.secretKey, s.signer)
 	c.Assert(err, IsNil)
 
-	client = http.Client{}
+	client = http.Client{Transport: s.transport}
 	// execute the HTTP request for object upload.
 	response, err = client.Do(request)
 	c.Assert(err, IsNil)
@@ -1595,10 +1693,10 @@ func (s *TestSuiteCommon) TestGetObjectLarge11MiB(c *C) {
 
 	// create HTTP request to download the object.
 	request, err = newTestSignedRequest("GET", getGetObjectURL(s.endPoint, bucketName, objectName),
-		0, nil, s.accessKey, s.secretKey)
+		0, nil, s.accessKey, s.secretKey, s.signer)
 	c.Assert(err, IsNil)
 
-	client = http.Client{}
+	client = http.Client{Transport: s.transport}
 	// execute the HTTP request.
 	response, err = client.Do(request)
 	c.Assert(err, IsNil)
@@ -1608,10 +1706,10 @@ func (s *TestSuiteCommon) TestGetObjectLarge11MiB(c *C) {
 	c.Assert(err, IsNil)
 
 	// Get md5Sum of the response content.
-	getMD5 := sumMD5(getContent)
+	getMD5 := getMD5Hash(getContent)
 
 	// Compare putContent and getContent.
-	c.Assert(hex.EncodeToString(putMD5), Equals, hex.EncodeToString(getMD5))
+	c.Assert(putMD5, Equals, getMD5)
 }
 
 // TestGetPartialObjectMisAligned - tests get object partially mis-aligned.
@@ -1622,10 +1720,10 @@ func (s *TestSuiteCommon) TestGetPartialObjectMisAligned(c *C) {
 	bucketName := getRandomBucketName()
 	// HTTP request to create the bucket.
 	request, err := newTestSignedRequest("PUT", getMakeBucketURL(s.endPoint, bucketName),
-		0, nil, s.accessKey, s.secretKey)
+		0, nil, s.accessKey, s.secretKey, s.signer)
 	c.Assert(err, IsNil)
 
-	client := http.Client{}
+	client := http.Client{Transport: s.transport}
 	// execute the HTTP request to create the bucket.
 	response, err := client.Do(request)
 	c.Assert(err, IsNil)
@@ -1654,10 +1752,10 @@ func (s *TestSuiteCommon) TestGetPartialObjectMisAligned(c *C) {
 	objectName := "test-big-file"
 	// HTTP request to upload the object.
 	request, err = newTestSignedRequest("PUT", getPutObjectURL(s.endPoint, bucketName, objectName),
-		int64(buf.Len()), buf, s.accessKey, s.secretKey)
+		int64(buf.Len()), buf, s.accessKey, s.secretKey, s.signer)
 	c.Assert(err, IsNil)
 
-	client = http.Client{}
+	client = http.Client{Transport: s.transport}
 	// execute the HTTP request to upload the object.
 	response, err = client.Do(request)
 	c.Assert(err, IsNil)
@@ -1684,12 +1782,12 @@ func (s *TestSuiteCommon) TestGetPartialObjectMisAligned(c *C) {
 	for _, t := range testCases {
 		// HTTP request to download the object.
 		request, err = newTestSignedRequest("GET", getGetObjectURL(s.endPoint, bucketName, objectName),
-			0, nil, s.accessKey, s.secretKey)
+			0, nil, s.accessKey, s.secretKey, s.signer)
 		c.Assert(err, IsNil)
 		// Get partial content based on the byte range set.
 		request.Header.Add("Range", "bytes="+t.byteRange)
 
-		client = http.Client{}
+		client = http.Client{Transport: s.transport}
 		// execute the HTTP request.
 		response, err = client.Do(request)
 		c.Assert(err, IsNil)
@@ -1710,10 +1808,10 @@ func (s *TestSuiteCommon) TestGetPartialObjectLarge11MiB(c *C) {
 	bucketName := getRandomBucketName()
 	// HTTP request to create the bucket.
 	request, err := newTestSignedRequest("PUT", getMakeBucketURL(s.endPoint, bucketName),
-		0, nil, s.accessKey, s.secretKey)
+		0, nil, s.accessKey, s.secretKey, s.signer)
 	c.Assert(err, IsNil)
 
-	client := http.Client{}
+	client := http.Client{Transport: s.transport}
 	// execute the HTTP request to create the bucket.
 	response, err := client.Do(request)
 	c.Assert(err, IsNil)
@@ -1742,10 +1840,10 @@ func (s *TestSuiteCommon) TestGetPartialObjectLarge11MiB(c *C) {
 	buf := bytes.NewReader([]byte(putContent))
 	// HTTP request to upload the object.
 	request, err = newTestSignedRequest("PUT", getPutObjectURL(s.endPoint, bucketName, objectName),
-		int64(buf.Len()), buf, s.accessKey, s.secretKey)
+		int64(buf.Len()), buf, s.accessKey, s.secretKey, s.signer)
 	c.Assert(err, IsNil)
 
-	client = http.Client{}
+	client = http.Client{Transport: s.transport}
 	// execute the HTTP request to upload the object.
 	response, err = client.Do(request)
 	c.Assert(err, IsNil)
@@ -1753,12 +1851,12 @@ func (s *TestSuiteCommon) TestGetPartialObjectLarge11MiB(c *C) {
 
 	// HTTP request to download the object.
 	request, err = newTestSignedRequest("GET", getGetObjectURL(s.endPoint, bucketName, objectName),
-		0, nil, s.accessKey, s.secretKey)
+		0, nil, s.accessKey, s.secretKey, s.signer)
 	c.Assert(err, IsNil)
 	// This range spans into first two blocks.
 	request.Header.Add("Range", "bytes=10485750-10485769")
 
-	client = http.Client{}
+	client = http.Client{Transport: s.transport}
 	// execute the HTTP request.
 	response, err = client.Do(request)
 	c.Assert(err, IsNil)
@@ -1778,10 +1876,10 @@ func (s *TestSuiteCommon) TestGetPartialObjectLarge10MiB(c *C) {
 	bucketName := getRandomBucketName()
 	// HTTP request to create the bucket.
 	request, err := newTestSignedRequest("PUT", getMakeBucketURL(s.endPoint, bucketName),
-		0, nil, s.accessKey, s.secretKey)
+		0, nil, s.accessKey, s.secretKey, s.signer)
 	c.Assert(err, IsNil)
 
-	client := http.Client{}
+	client := http.Client{Transport: s.transport}
 	// execute the HTTP request to create bucket.
 	response, err := client.Do(request)
 	// expecting the error to be nil.
@@ -1811,10 +1909,10 @@ func (s *TestSuiteCommon) TestGetPartialObjectLarge10MiB(c *C) {
 	objectName := "test-big-10Mb-file"
 	// HTTP request to upload the object.
 	request, err = newTestSignedRequest("PUT", getPutObjectURL(s.endPoint, bucketName, objectName),
-		int64(buf.Len()), buf, s.accessKey, s.secretKey)
+		int64(buf.Len()), buf, s.accessKey, s.secretKey, s.signer)
 	c.Assert(err, IsNil)
 
-	client = http.Client{}
+	client = http.Client{Transport: s.transport}
 	// execute the HTTP request to upload the object.
 	response, err = client.Do(request)
 	c.Assert(err, IsNil)
@@ -1823,12 +1921,12 @@ func (s *TestSuiteCommon) TestGetPartialObjectLarge10MiB(c *C) {
 
 	// HTTP request to download the object.
 	request, err = newTestSignedRequest("GET", getGetObjectURL(s.endPoint, bucketName, objectName),
-		0, nil, s.accessKey, s.secretKey)
+		0, nil, s.accessKey, s.secretKey, s.signer)
 	c.Assert(err, IsNil)
 	// Get partial content based on the byte range set.
 	request.Header.Add("Range", "bytes=2048-2058")
 
-	client = http.Client{}
+	client = http.Client{Transport: s.transport}
 	// execute the HTTP request to download the partila content.
 	response, err = client.Do(request)
 	c.Assert(err, IsNil)
@@ -1849,10 +1947,10 @@ func (s *TestSuiteCommon) TestGetObjectErrors(c *C) {
 
 	// HTTP request to create the bucket.
 	request, err := newTestSignedRequest("PUT", getMakeBucketURL(s.endPoint, bucketName),
-		0, nil, s.accessKey, s.secretKey)
+		0, nil, s.accessKey, s.secretKey, s.signer)
 	c.Assert(err, IsNil)
 
-	client := http.Client{}
+	client := http.Client{Transport: s.transport}
 	// execute the HTTP request to create bucket.
 	response, err := client.Do(request)
 	c.Assert(err, IsNil)
@@ -1863,17 +1961,17 @@ func (s *TestSuiteCommon) TestGetObjectErrors(c *C) {
 	// Since the specified object doesn't exist in the given bucket,
 	// expected to fail with error message "NoSuchKey"
 	request, err = newTestSignedRequest("GET", getGetObjectURL(s.endPoint, bucketName, objectName),
-		0, nil, s.accessKey, s.secretKey)
+		0, nil, s.accessKey, s.secretKey, s.signer)
 	c.Assert(err, IsNil)
 
-	client = http.Client{}
+	client = http.Client{Transport: s.transport}
 	response, err = client.Do(request)
 	c.Assert(err, IsNil)
 	verifyError(c, response, "NoSuchKey", "The specified key does not exist.", http.StatusNotFound)
 
 	// request to download an object, but an invalid bucket name is set.
-	request, err = newTestSignedRequest("GET", getGetObjectURL(s.endPoint, "/getobjecterrors-.", objectName),
-		0, nil, s.accessKey, s.secretKey)
+	request, err = newTestSignedRequest("GET", getGetObjectURL(s.endPoint, "getobjecterrors-.", objectName),
+		0, nil, s.accessKey, s.secretKey, s.signer)
 	c.Assert(err, IsNil)
 
 	// execute the HTTP request.
@@ -1889,10 +1987,10 @@ func (s *TestSuiteCommon) TestGetObjectRangeErrors(c *C) {
 	bucketName := getRandomBucketName()
 	// HTTP request to create the bucket.
 	request, err := newTestSignedRequest("PUT", getMakeBucketURL(s.endPoint, bucketName),
-		0, nil, s.accessKey, s.secretKey)
+		0, nil, s.accessKey, s.secretKey, s.signer)
 	c.Assert(err, IsNil)
 
-	client := http.Client{}
+	client := http.Client{Transport: s.transport}
 	// execute the HTTP request to create bucket.
 	response, err := client.Do(request)
 	c.Assert(err, IsNil)
@@ -1904,10 +2002,10 @@ func (s *TestSuiteCommon) TestGetObjectRangeErrors(c *C) {
 	objectName := "test-object"
 	// HTTP request to upload the object.
 	request, err = newTestSignedRequest("PUT", getPutObjectURL(s.endPoint, bucketName, objectName),
-		int64(buffer1.Len()), buffer1, s.accessKey, s.secretKey)
+		int64(buffer1.Len()), buffer1, s.accessKey, s.secretKey, s.signer)
 	c.Assert(err, IsNil)
 
-	client = http.Client{}
+	client = http.Client{Transport: s.transport}
 	// execute the HTTP request to upload the object.
 	response, err = client.Do(request)
 	c.Assert(err, IsNil)
@@ -1916,12 +2014,12 @@ func (s *TestSuiteCommon) TestGetObjectRangeErrors(c *C) {
 
 	// HTTP request to download the object.
 	request, err = newTestSignedRequest("GET", getGetObjectURL(s.endPoint, bucketName, objectName),
-		0, nil, s.accessKey, s.secretKey)
+		0, nil, s.accessKey, s.secretKey, s.signer)
 	// Invalid byte range set.
 	request.Header.Add("Range", "bytes=-0")
 	c.Assert(err, IsNil)
 
-	client = http.Client{}
+	client = http.Client{Transport: s.transport}
 	// execute the HTTP request.
 	response, err = client.Do(request)
 	c.Assert(err, IsNil)
@@ -1935,10 +2033,10 @@ func (s *TestSuiteCommon) TestObjectMultipartAbort(c *C) {
 	bucketName := getRandomBucketName()
 	// HTTP request to create the bucket.
 	request, err := newTestSignedRequest("PUT", getMakeBucketURL(s.endPoint, bucketName),
-		0, nil, s.accessKey, s.secretKey)
+		0, nil, s.accessKey, s.secretKey, s.signer)
 	c.Assert(err, IsNil)
 
-	client := http.Client{}
+	client := http.Client{Transport: s.transport}
 	// execute the HTTP request to create bucket.
 	response, err := client.Do(request)
 	c.Assert(err, IsNil)
@@ -1955,11 +2053,12 @@ func (s *TestSuiteCommon) TestObjectMultipartAbort(c *C) {
 
 	// construct HTTP request to initiate a NewMultipart upload.
 	request, err = newTestSignedRequest("POST", getNewMultipartURL(s.endPoint, bucketName, objectName),
-		0, nil, s.accessKey, s.secretKey)
+		0, nil, s.accessKey, s.secretKey, s.signer)
 	c.Assert(err, IsNil)
 
 	// execute the HTTP request initiating the new multipart upload.
 	response, err = client.Do(request)
+	c.Assert(err, IsNil)
 	c.Assert(response.StatusCode, Equals, http.StatusOK)
 
 	// parse the response body and obtain the new upload ID.
@@ -1972,11 +2071,12 @@ func (s *TestSuiteCommon) TestObjectMultipartAbort(c *C) {
 
 	// construct HTTP request to initiate a NewMultipart upload.
 	request, err = newTestSignedRequest("POST", getNewMultipartURL(s.endPoint, bucketName, objectName),
-		0, nil, s.accessKey, s.secretKey)
+		0, nil, s.accessKey, s.secretKey, s.signer)
 	c.Assert(err, IsNil)
 
 	// execute the HTTP request initiating the new multipart upload.
 	response, err = client.Do(request)
+	c.Assert(err, IsNil)
 	c.Assert(response.StatusCode, Equals, http.StatusOK)
 
 	// parse the response body and obtain the new upload ID.
@@ -1993,7 +2093,7 @@ func (s *TestSuiteCommon) TestObjectMultipartAbort(c *C) {
 	buffer1 := bytes.NewReader([]byte("hello world"))
 	// HTTP request for the part to be uploaded.
 	request, err = newTestSignedRequest("PUT", getPartUploadURL(s.endPoint, bucketName, objectName, uploadID, "1"),
-		int64(buffer1.Len()), buffer1, s.accessKey, s.secretKey)
+		int64(buffer1.Len()), buffer1, s.accessKey, s.secretKey, s.signer)
 	c.Assert(err, IsNil)
 	// execute the HTTP request to upload the first part.
 	response1, err := client.Do(request)
@@ -2004,7 +2104,7 @@ func (s *TestSuiteCommon) TestObjectMultipartAbort(c *C) {
 	buffer2 := bytes.NewReader([]byte("hello world"))
 	// HTTP request for the second part to be uploaded.
 	request, err = newTestSignedRequest("PUT", getPartUploadURL(s.endPoint, bucketName, objectName, uploadID, "2"),
-		int64(buffer2.Len()), buffer2, s.accessKey, s.secretKey)
+		int64(buffer2.Len()), buffer2, s.accessKey, s.secretKey, s.signer)
 	c.Assert(err, IsNil)
 	// execute the HTTP request to upload the second part.
 	response2, err := client.Do(request)
@@ -2012,7 +2112,7 @@ func (s *TestSuiteCommon) TestObjectMultipartAbort(c *C) {
 	c.Assert(response2.StatusCode, Equals, http.StatusOK)
 	// HTTP request for aborting the multipart upload.
 	request, err = newTestSignedRequest("DELETE", getAbortMultipartUploadURL(s.endPoint, bucketName, objectName, uploadID),
-		0, nil, s.accessKey, s.secretKey)
+		0, nil, s.accessKey, s.secretKey, s.signer)
 	c.Assert(err, IsNil)
 	// execute the HTTP request to abort the multipart upload.
 	response3, err := client.Do(request)
@@ -2028,10 +2128,10 @@ func (s *TestSuiteCommon) TestBucketMultipartList(c *C) {
 	bucketName := getRandomBucketName()
 	// HTTP request to create the bucket.
 	request, err := newTestSignedRequest("PUT", getMakeBucketURL(s.endPoint, bucketName), 0,
-		nil, s.accessKey, s.secretKey)
+		nil, s.accessKey, s.secretKey, s.signer)
 	c.Assert(err, IsNil)
 
-	client := http.Client{}
+	client := http.Client{Transport: s.transport}
 	// execute the HTTP request to create bucket.
 	response, err := client.Do(request)
 	c.Assert(err, IsNil)
@@ -2040,7 +2140,7 @@ func (s *TestSuiteCommon) TestBucketMultipartList(c *C) {
 	objectName := "test-multipart-object"
 	// construct HTTP request to initiate a NewMultipart upload.
 	request, err = newTestSignedRequest("POST", getNewMultipartURL(s.endPoint, bucketName, objectName),
-		0, nil, s.accessKey, s.secretKey)
+		0, nil, s.accessKey, s.secretKey, s.signer)
 	c.Assert(err, IsNil)
 	// execute the HTTP request initiating the new multipart upload.
 	response, err = client.Do(request)
@@ -2062,7 +2162,7 @@ func (s *TestSuiteCommon) TestBucketMultipartList(c *C) {
 	buffer1 := bytes.NewReader([]byte("hello world"))
 	// HTTP request for the part to be uploaded.
 	request, err = newTestSignedRequest("PUT", getPartUploadURL(s.endPoint, bucketName, objectName, uploadID, "1"),
-		int64(buffer1.Len()), buffer1, s.accessKey, s.secretKey)
+		int64(buffer1.Len()), buffer1, s.accessKey, s.secretKey, s.signer)
 	c.Assert(err, IsNil)
 	// execute the HTTP request to upload the first part.
 	response1, err := client.Do(request)
@@ -2073,7 +2173,7 @@ func (s *TestSuiteCommon) TestBucketMultipartList(c *C) {
 	buffer2 := bytes.NewReader([]byte("hello world"))
 	// HTTP request for the second part to be uploaded.
 	request, err = newTestSignedRequest("PUT", getPartUploadURL(s.endPoint, bucketName, objectName, uploadID, "2"),
-		int64(buffer2.Len()), buffer2, s.accessKey, s.secretKey)
+		int64(buffer2.Len()), buffer2, s.accessKey, s.secretKey, s.signer)
 	c.Assert(err, IsNil)
 	// execute the HTTP request to upload the second part.
 	response2, err := client.Do(request)
@@ -2082,7 +2182,7 @@ func (s *TestSuiteCommon) TestBucketMultipartList(c *C) {
 
 	// HTTP request to ListMultipart Uploads.
 	request, err = newTestSignedRequest("GET", getListMultipartURL(s.endPoint, bucketName),
-		0, nil, s.accessKey, s.secretKey)
+		0, nil, s.accessKey, s.secretKey, s.signer)
 	c.Assert(err, IsNil)
 	// execute the HTTP request.
 	response3, err := client.Do(request)
@@ -2141,10 +2241,10 @@ func (s *TestSuiteCommon) TestValidateObjectMultipartUploadID(c *C) {
 	bucketName := getRandomBucketName()
 	// HTTP request to create the bucket.
 	request, err := newTestSignedRequest("PUT", getMakeBucketURL(s.endPoint, bucketName),
-		0, nil, s.accessKey, s.secretKey)
+		0, nil, s.accessKey, s.secretKey, s.signer)
 	c.Assert(err, IsNil)
 
-	client := http.Client{}
+	client := http.Client{Transport: s.transport}
 	// execute the HTTP request to create bucket.
 	response, err := client.Do(request)
 	c.Assert(err, IsNil)
@@ -2153,7 +2253,7 @@ func (s *TestSuiteCommon) TestValidateObjectMultipartUploadID(c *C) {
 	objectName := "directory1/directory2/object"
 	// construct HTTP request to initiate a NewMultipart upload.
 	request, err = newTestSignedRequest("POST", getNewMultipartURL(s.endPoint, bucketName, objectName),
-		0, nil, s.accessKey, s.secretKey)
+		0, nil, s.accessKey, s.secretKey, s.signer)
 	c.Assert(err, IsNil)
 	// execute the HTTP request initiating the new multipart upload.
 	response, err = client.Do(request)
@@ -2177,10 +2277,10 @@ func (s *TestSuiteCommon) TestObjectMultipartListError(c *C) {
 	bucketName := getRandomBucketName()
 	// HTTP request to create the bucket.
 	request, err := newTestSignedRequest("PUT", getMakeBucketURL(s.endPoint, bucketName),
-		0, nil, s.accessKey, s.secretKey)
+		0, nil, s.accessKey, s.secretKey, s.signer)
 	c.Assert(err, IsNil)
 
-	client := http.Client{}
+	client := http.Client{Transport: s.transport}
 	// execute the HTTP request to create bucket.
 	response, err := client.Do(request)
 	c.Assert(err, IsNil)
@@ -2189,10 +2289,11 @@ func (s *TestSuiteCommon) TestObjectMultipartListError(c *C) {
 	objectName := "test-multipart-object"
 	// construct HTTP request to initiate a NewMultipart upload.
 	request, err = newTestSignedRequest("POST", getNewMultipartURL(s.endPoint, bucketName, objectName),
-		0, nil, s.accessKey, s.secretKey)
+		0, nil, s.accessKey, s.secretKey, s.signer)
 	c.Assert(err, IsNil)
 	// execute the HTTP request initiating the new multipart upload.
 	response, err = client.Do(request)
+	c.Assert(err, IsNil)
 	c.Assert(response.StatusCode, Equals, http.StatusOK)
 	// parse the response body and obtain the new upload ID.
 	decoder := xml.NewDecoder(response.Body)
@@ -2208,7 +2309,7 @@ func (s *TestSuiteCommon) TestObjectMultipartListError(c *C) {
 	buffer1 := bytes.NewReader([]byte("hello world"))
 	// HTTP request for the part to be uploaded.
 	request, err = newTestSignedRequest("PUT", getPartUploadURL(s.endPoint, bucketName, objectName, uploadID, "1"),
-		int64(buffer1.Len()), buffer1, s.accessKey, s.secretKey)
+		int64(buffer1.Len()), buffer1, s.accessKey, s.secretKey, s.signer)
 	c.Assert(err, IsNil)
 	// execute the HTTP request to upload the first part.
 	response1, err := client.Do(request)
@@ -2219,7 +2320,7 @@ func (s *TestSuiteCommon) TestObjectMultipartListError(c *C) {
 	buffer2 := bytes.NewReader([]byte("hello world"))
 	// HTTP request for the second part to be uploaded.
 	request, err = newTestSignedRequest("PUT", getPartUploadURL(s.endPoint, bucketName, objectName, uploadID, "2"),
-		int64(buffer2.Len()), buffer2, s.accessKey, s.secretKey)
+		int64(buffer2.Len()), buffer2, s.accessKey, s.secretKey, s.signer)
 	c.Assert(err, IsNil)
 
 	// execute the HTTP request to upload the second part.
@@ -2229,8 +2330,8 @@ func (s *TestSuiteCommon) TestObjectMultipartListError(c *C) {
 
 	// HTTP request to ListMultipart Uploads.
 	// max-keys is set to valid value of 1
-	request, err = newTestSignedRequest("GET", getListMultipartURLWithParams(s.endPoint, bucketName, objectName, uploadID, "1"),
-		0, nil, s.accessKey, s.secretKey)
+	request, err = newTestSignedRequest("GET", getListMultipartURLWithParams(s.endPoint, bucketName, objectName, uploadID, "1", "", ""),
+		0, nil, s.accessKey, s.secretKey, s.signer)
 	c.Assert(err, IsNil)
 	// execute the HTTP request.
 	response3, err := client.Do(request)
@@ -2239,8 +2340,8 @@ func (s *TestSuiteCommon) TestObjectMultipartListError(c *C) {
 
 	// HTTP request to ListMultipart Uploads.
 	// max-keys is set to invalid value of -2.
-	request, err = newTestSignedRequest("GET", getListMultipartURLWithParams(s.endPoint, bucketName, objectName, uploadID, "-2"),
-		0, nil, s.accessKey, s.secretKey)
+	request, err = newTestSignedRequest("GET", getListMultipartURLWithParams(s.endPoint, bucketName, objectName, uploadID, "-2", "", ""),
+		0, nil, s.accessKey, s.secretKey, s.signer)
 	c.Assert(err, IsNil)
 	// execute the HTTP request.
 	response4, err := client.Do(request)
@@ -2257,10 +2358,10 @@ func (s *TestSuiteCommon) TestObjectValidMD5(c *C) {
 	bucketName := getRandomBucketName()
 	// HTTP request to create the bucket.
 	request, err := newTestSignedRequest("PUT", getMakeBucketURL(s.endPoint, bucketName),
-		0, nil, s.accessKey, s.secretKey)
+		0, nil, s.accessKey, s.secretKey, s.signer)
 	c.Assert(err, IsNil)
 
-	client := http.Client{}
+	client := http.Client{Transport: s.transport}
 	// execute the HTTP request to create bucket.
 	response, err := client.Do(request)
 	c.Assert(err, IsNil)
@@ -2268,21 +2369,19 @@ func (s *TestSuiteCommon) TestObjectValidMD5(c *C) {
 
 	// Create a byte array of 5MB.
 	// content for the object to be uploaded.
-	data := bytes.Repeat([]byte("0123456789abcdef"), 5*1024*1024/16)
+	data := bytes.Repeat([]byte("0123456789abcdef"), 5*humanize.MiByte/16)
 	// calculate md5Sum of the data.
-	hasher := md5.New()
-	hasher.Write(data)
-	md5Sum := hasher.Sum(nil)
+	md5SumBase64 := getMD5HashBase64(data)
 
 	buffer1 := bytes.NewReader(data)
 	objectName := "test-1-object"
 	// HTTP request for the object to be uploaded.
 	request, err = newTestSignedRequest("PUT", getPutObjectURL(s.endPoint, bucketName, objectName),
-		int64(buffer1.Len()), buffer1, s.accessKey, s.secretKey)
+		int64(buffer1.Len()), buffer1, s.accessKey, s.secretKey, s.signer)
 	c.Assert(err, IsNil)
 	// set the Content-Md5 to be the hash to content.
-	request.Header.Set("Content-Md5", base64.StdEncoding.EncodeToString(md5Sum))
-	client = http.Client{}
+	request.Header.Set("Content-Md5", md5SumBase64)
+	client = http.Client{Transport: s.transport}
 	response, err = client.Do(request)
 	c.Assert(err, IsNil)
 	// expecting a successful upload.
@@ -2291,12 +2390,12 @@ func (s *TestSuiteCommon) TestObjectValidMD5(c *C) {
 	buffer1 = bytes.NewReader(data)
 	// HTTP request for the object to be uploaded.
 	request, err = newTestSignedRequest("PUT", getPutObjectURL(s.endPoint, bucketName, objectName),
-		int64(buffer1.Len()), buffer1, s.accessKey, s.secretKey)
+		int64(buffer1.Len()), buffer1, s.accessKey, s.secretKey, s.signer)
 	c.Assert(err, IsNil)
 	// set Content-Md5 to invalid value.
 	request.Header.Set("Content-Md5", "kvLTlMrX9NpYDQlEIFlnDA==")
 	// expecting a failure during upload.
-	client = http.Client{}
+	client = http.Client{Transport: s.transport}
 	response, err = client.Do(request)
 	c.Assert(err, IsNil)
 	// Since Content-Md5 header was wrong, expecting to fail with "SignatureDoesNotMatch" error.
@@ -2310,10 +2409,10 @@ func (s *TestSuiteCommon) TestObjectMultipart(c *C) {
 	bucketName := getRandomBucketName()
 	// HTTP request to create the bucket.
 	request, err := newTestSignedRequest("PUT", getMakeBucketURL(s.endPoint, bucketName),
-		0, nil, s.accessKey, s.secretKey)
+		0, nil, s.accessKey, s.secretKey, s.signer)
 	c.Assert(err, IsNil)
 
-	client := http.Client{}
+	client := http.Client{Transport: s.transport}
 	// execute the HTTP request to create bucket.
 	response, err := client.Do(request)
 	c.Assert(err, IsNil)
@@ -2322,10 +2421,10 @@ func (s *TestSuiteCommon) TestObjectMultipart(c *C) {
 	objectName := "test-multipart-object"
 	// construct HTTP request to initiate a NewMultipart upload.
 	request, err = newTestSignedRequest("POST", getNewMultipartURL(s.endPoint, bucketName, objectName),
-		0, nil, s.accessKey, s.secretKey)
+		0, nil, s.accessKey, s.secretKey, s.signer)
 	c.Assert(err, IsNil)
 
-	client = http.Client{}
+	client = http.Client{Transport: s.transport}
 	// execute the HTTP request initiating the new multipart upload.
 	response, err = client.Do(request)
 	c.Assert(err, IsNil)
@@ -2343,21 +2442,19 @@ func (s *TestSuiteCommon) TestObjectMultipart(c *C) {
 
 	// content for the part to be uploaded.
 	// Create a byte array of 5MB.
-	data := bytes.Repeat([]byte("0123456789abcdef"), 5*1024*1024/16)
+	data := bytes.Repeat([]byte("0123456789abcdef"), 5*humanize.MiByte/16)
 	// calculate md5Sum of the data.
-	hasher := md5.New()
-	hasher.Write(data)
-	md5Sum := hasher.Sum(nil)
+	md5SumBase64 := getMD5HashBase64(data)
 
 	buffer1 := bytes.NewReader(data)
 	// HTTP request for the part to be uploaded.
 	request, err = newTestSignedRequest("PUT", getPartUploadURL(s.endPoint, bucketName, objectName, uploadID, "1"),
-		int64(buffer1.Len()), buffer1, s.accessKey, s.secretKey)
+		int64(buffer1.Len()), buffer1, s.accessKey, s.secretKey, s.signer)
 	// set the Content-Md5 header to the base64 encoding the md5Sum of the content.
-	request.Header.Set("Content-Md5", base64.StdEncoding.EncodeToString(md5Sum))
+	request.Header.Set("Content-Md5", md5SumBase64)
 	c.Assert(err, IsNil)
 
-	client = http.Client{}
+	client = http.Client{Transport: s.transport}
 	// execute the HTTP request to upload the first part.
 	response1, err := client.Do(request)
 	c.Assert(err, IsNil)
@@ -2367,20 +2464,18 @@ func (s *TestSuiteCommon) TestObjectMultipart(c *C) {
 	// Create a byte array of 1 byte.
 	data = []byte("0")
 
-	hasher = md5.New()
-	hasher.Write(data)
 	// calculate md5Sum of the data.
-	md5Sum = hasher.Sum(nil)
+	md5SumBase64 = getMD5HashBase64(data)
 
 	buffer2 := bytes.NewReader(data)
 	// HTTP request for the second part to be uploaded.
 	request, err = newTestSignedRequest("PUT", getPartUploadURL(s.endPoint, bucketName, objectName, uploadID, "2"),
-		int64(buffer2.Len()), buffer2, s.accessKey, s.secretKey)
+		int64(buffer2.Len()), buffer2, s.accessKey, s.secretKey, s.signer)
 	// set the Content-Md5 header to the base64 encoding the md5Sum of the content.
-	request.Header.Set("Content-Md5", base64.StdEncoding.EncodeToString(md5Sum))
+	request.Header.Set("Content-Md5", md5SumBase64)
 	c.Assert(err, IsNil)
 
-	client = http.Client{}
+	client = http.Client{Transport: s.transport}
 	// execute the HTTP request to upload the second part.
 	response2, err := client.Do(request)
 	c.Assert(err, IsNil)
@@ -2404,12 +2499,19 @@ func (s *TestSuiteCommon) TestObjectMultipart(c *C) {
 	c.Assert(err, IsNil)
 	// Indicating that all parts are uploaded and initiating completeMultipartUpload.
 	request, err = newTestSignedRequest("POST", getCompleteMultipartUploadURL(s.endPoint, bucketName, objectName, uploadID),
-		int64(len(completeBytes)), bytes.NewReader(completeBytes), s.accessKey, s.secretKey)
+		int64(len(completeBytes)), bytes.NewReader(completeBytes), s.accessKey, s.secretKey, s.signer)
 	c.Assert(err, IsNil)
 	// Execute the complete multipart request.
 	response, err = client.Do(request)
 	c.Assert(err, IsNil)
 	// verify whether complete multipart was successful.
 	c.Assert(response.StatusCode, Equals, http.StatusOK)
-
+	var parts []completePart
+	for _, part := range completeUploads.Parts {
+		part.ETag = strings.Trim(part.ETag, "\"")
+		parts = append(parts, part)
+	}
+	etag, err := getCompleteMultipartMD5(parts)
+	c.Assert(err, IsNil)
+	c.Assert(strings.Trim(response.Header.Get("Etag"), "\""), Equals, etag)
 }
