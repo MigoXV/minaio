@@ -1,5 +1,5 @@
 /*
- * Minio Cloud Storage, (C) 2015 Minio, Inc.
+ * Minio Cloud Storage, (C) 2017 Minio, Inc.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -14,21 +14,27 @@
  * limitations under the License.
  */
 
-package cmd
+package sys
 
-import (
-	"github.com/minio/cli"
-	"github.com/minio/minio/pkg/trie"
-)
+import "testing"
 
-// Collection of minio commands currently supported are.
-var commands = []cli.Command{}
+// Test get max memory limit.
+func TestGetMaxMemoryLimit(t *testing.T) {
+	_, _, err := GetMaxMemoryLimit()
+	if err != nil {
+		t.Errorf("expected: nil, got: %v", err)
+	}
+}
 
-// Collection of minio commands currently supported in a trie tree.
-var commandsTree = trie.NewTrie()
+// Test set memory limit
+func TestSetMaxMemoryLimit(t *testing.T) {
+	curLimit, maxLimit, err := GetMaxMemoryLimit()
+	if err != nil {
+		t.Fatalf("Unable to get max memory limit. %v", err)
+	}
 
-// registerCommand registers a cli command.
-func registerCommand(command cli.Command) {
-	commands = append(commands, command)
-	commandsTree.Insert(command.Name)
+	err = SetMaxMemoryLimit(curLimit, maxLimit)
+	if err != nil {
+		t.Errorf("expected: nil, got: %v", err)
+	}
 }

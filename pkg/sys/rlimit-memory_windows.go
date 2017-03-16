@@ -1,3 +1,5 @@
+// +build windows
+
 /*
  * Minio Cloud Storage, (C) 2017 Minio, Inc.
  *
@@ -14,28 +16,16 @@
  * limitations under the License.
  */
 
-package cmd
+package sys
 
-import (
-	"testing"
+// GetMaxMemoryLimit - returns the maximum size of the process's virtual memory (address space) in bytes.
+func GetMaxMemoryLimit() (curLimit, maxLimit uint64, err error) {
+	// Nothing to do for windows.
+	return curLimit, maxLimit, err
+}
 
-	"github.com/minio/cli"
-)
-
-// Tests register command function.
-func TestRegisterCommand(t *testing.T) {
-	registerCommand(cli.Command{
-		Name: "test1",
-	})
-	ccount := len(commands)
-	if ccount != 1 {
-		t.Fatalf("Unexpected number of commands found %d", ccount)
-	}
-	registerCommand(cli.Command{
-		Name: "test2",
-	})
-	ccount = len(commands)
-	if ccount != 2 {
-		t.Fatalf("Unexpected number of commands found %d", ccount)
-	}
+// SetMaxMemoryLimit - sets the maximum size of the process's virtual memory (address space) in bytes.
+func SetMaxMemoryLimit(curLimit, maxLimit uint64) error {
+	// Nothing to do for windows.
+	return nil
 }
