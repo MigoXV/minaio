@@ -18,7 +18,7 @@ package cmd
 
 import (
 	"errors"
-	"strings"
+	"fmt"
 
 	"github.com/minio/minio/pkg/wildcard"
 )
@@ -30,6 +30,8 @@ const (
 
 	// Static string indicating queue type 'amqp'.
 	queueTypeAMQP = "amqp"
+	// Static string indicating queue type 'mqtt'.
+	queueTypeMQTT = "mqtt"
 	// Static string indicating queue type 'nats'.
 	queueTypeNATS = "nats"
 	// Static string indicating queue type 'elasticsearch'.
@@ -38,6 +40,16 @@ const (
 	queueTypeRedis = "redis"
 	// Static string indicating queue type 'postgresql'.
 	queueTypePostgreSQL = "postgresql"
+	// Static string indicating queue type 'mysql'.
+	queueTypeMySQL = "mysql"
+	// Static string indicating queue type 'kafka'.
+	queueTypeKafka = "kafka"
+	// Static string for Webhooks
+	queueTypeWebhook = "webhook"
+
+	// Notifier format value constants
+	formatNamespace = "namespace"
+	formatAccess    = "access"
 )
 
 // Topic type.
@@ -51,22 +63,12 @@ const (
 
 var errNotifyNotEnabled = errors.New("requested notifier not enabled")
 
-// Notifier represents collection of supported notification queues.
-type notifier struct {
-	AMQP          map[string]amqpNotify          `json:"amqp"`
-	NATS          map[string]natsNotify          `json:"nats"`
-	ElasticSearch map[string]elasticSearchNotify `json:"elasticsearch"`
-	Redis         map[string]redisNotify         `json:"redis"`
-	PostgreSQL    map[string]postgreSQLNotify    `json:"postgresql"`
-	// Add new notification queues.
-}
-
 // Returns true if queueArn is for an AMQP queue.
 func isAMQPQueue(sqsArn arnSQS) bool {
 	if sqsArn.Type != queueTypeAMQP {
 		return false
 	}
-	amqpL := serverConfig.GetAMQPNotifyByID(sqsArn.AccountID)
+	amqpL := serverConfig.Notify.GetAMQPByID(sqsArn.AccountID)
 	if !amqpL.Enable {
 		return false
 	}
@@ -80,23 +82,51 @@ func isAMQPQueue(sqsArn arnSQS) bool {
 	return true
 }
 
+// Returns true if mqttARN is for an MQTT queue.
+func isMQTTQueue(sqsArn arnSQS) bool {
+	if sqsArn.Type != queueTypeMQTT {
+		return false
+	}
+	mqttL := serverConfig.Notify.GetMQTTByID(sqsArn.AccountID)
+	if !mqttL.Enable {
+		return false
+	}
+	// Connect to mqtt server to validate.
+	mqttC, err := dialMQTT(mqttL)
+	if err != nil {
+		errorIf(err, "Unable to connect to mqtt service. %#v", mqttL)
+		return false
+	}
+	defer mqttC.Client.Disconnect(250)
+	return true
+}
+
 // Returns true if natsArn is for an NATS queue.
 func isNATSQueue(sqsArn arnSQS) bool {
 	if sqsArn.Type != queueTypeNATS {
 		return false
 	}
-	natsL := serverConfig.GetNATSNotifyByID(sqsArn.AccountID)
+	natsL := serverConfig.Notify.GetNATSByID(sqsArn.AccountID)
 	if !natsL.Enable {
 		return false
 	}
 	// Connect to nats server to validate.
-	natsC, err := dialNATS(natsL)
+	natsC, err := dialNATS(natsL, true)
 	if err != nil {
 		errorIf(err, "Unable to connect to nats service. %#v", natsL)
 		return false
 	}
-	defer natsC.Close()
+	closeNATS(natsC)
 	return true
+}
+
+// Returns true if queueArn is for an Webhook queue
+func isWebhookQueue(sqsArn arnSQS) bool {
+	if sqsArn.Type != queueTypeWebhook {
+		return false
+	}
+	rNotify := serverConfig.Notify.GetWebhookByID(sqsArn.AccountID)
+	return rNotify.Enable
 }
 
 // Returns true if queueArn is for an Redis queue.
@@ -104,7 +134,7 @@ func isRedisQueue(sqsArn arnSQS) bool {
 	if sqsArn.Type != queueTypeRedis {
 		return false
 	}
-	rNotify := serverConfig.GetRedisNotifyByID(sqsArn.AccountID)
+	rNotify := serverConfig.Notify.GetRedisByID(sqsArn.AccountID)
 	if !rNotify.Enable {
 		return false
 	}
@@ -123,7 +153,7 @@ func isElasticQueue(sqsArn arnSQS) bool {
 	if sqsArn.Type != queueTypeElastic {
 		return false
 	}
-	esNotify := serverConfig.GetElasticSearchNotifyByID(sqsArn.AccountID)
+	esNotify := serverConfig.Notify.GetElasticSearchByID(sqsArn.AccountID)
 	if !esNotify.Enable {
 		return false
 	}
@@ -141,7 +171,7 @@ func isPostgreSQLQueue(sqsArn arnSQS) bool {
 	if sqsArn.Type != queueTypePostgreSQL {
 		return false
 	}
-	pgNotify := serverConfig.GetPostgreSQLNotifyByID(sqsArn.AccountID)
+	pgNotify := serverConfig.Notify.GetPostgreSQLByID(sqsArn.AccountID)
 	if !pgNotify.Enable {
 		return false
 	}
@@ -151,6 +181,42 @@ func isPostgreSQLQueue(sqsArn arnSQS) bool {
 		return false
 	}
 	defer pgC.Close()
+	return true
+}
+
+// Returns true if queueArn is for MySQL.
+func isMySQLQueue(sqsArn arnSQS) bool {
+	if sqsArn.Type != queueTypeMySQL {
+		return false
+	}
+	msqlNotify := serverConfig.Notify.GetMySQLByID(sqsArn.AccountID)
+	if !msqlNotify.Enable {
+		return false
+	}
+	myC, err := dialMySQL(msqlNotify)
+	if err != nil {
+		errorIf(err, "Unable to connect to MySQL server %#v", msqlNotify)
+		return false
+	}
+	defer myC.Close()
+	return true
+}
+
+// Returns true if queueArn is for Kafka.
+func isKafkaQueue(sqsArn arnSQS) bool {
+	if sqsArn.Type != queueTypeKafka {
+		return false
+	}
+	kafkaNotifyCfg := serverConfig.Notify.GetKafkaByID(sqsArn.AccountID)
+	if !kafkaNotifyCfg.Enable {
+		return false
+	}
+	kafkaC, err := dialKafka(kafkaNotifyCfg)
+	if err != nil {
+		errorIf(err, "Unable to dial Kafka server %#v", kafkaNotifyCfg)
+		return false
+	}
+	defer kafkaC.Close()
 	return true
 }
 
@@ -170,10 +236,23 @@ func filterRuleMatch(object string, frs []filterRule) bool {
 	var prefixMatch, suffixMatch = true, true
 	for _, fr := range frs {
 		if isValidFilterNamePrefix(fr.Name) {
-			prefixMatch = strings.HasPrefix(object, fr.Value)
+			prefixMatch = hasPrefix(object, fr.Value)
 		} else if isValidFilterNameSuffix(fr.Name) {
-			suffixMatch = strings.HasSuffix(object, fr.Value)
+			suffixMatch = hasSuffix(object, fr.Value)
 		}
 	}
 	return prefixMatch && suffixMatch
+}
+
+// A type to represent dynamic error generation functions for
+// notifications.
+type notificationErrorFactoryFunc func(string, ...interface{}) error
+
+// A function to build dynamic error generation functions for
+// notifications by setting an error prefix string.
+func newNotificationErrorFactory(prefix string) notificationErrorFactoryFunc {
+	return func(msg string, a ...interface{}) error {
+		s := fmt.Sprintf(msg, a...)
+		return fmt.Errorf("%s: %s", prefix, s)
+	}
 }

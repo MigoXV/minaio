@@ -1,5 +1,5 @@
 /*
- * Minio Cloud Storage (C) 2016 Minio, Inc.
+ * Minio Cloud Storage (C) 2016, 2017 Minio, Inc.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -18,6 +18,8 @@ package cmd
 
 import (
 	"bytes"
+	"path"
+	"path/filepath"
 	"strconv"
 	"testing"
 )
@@ -25,7 +27,9 @@ import (
 // TestListObjectsHeal - Tests ListObjectsHeal API for XL
 func TestListObjectsHeal(t *testing.T) {
 
-	rootPath, err := newTestConfig("us-east-1")
+	initNSLock(false)
+
+	rootPath, err := newTestConfig(globalMinioDefaultRegion)
 	if err != nil {
 		t.Fatalf("Init Test config failed")
 	}
@@ -44,20 +48,20 @@ func TestListObjectsHeal(t *testing.T) {
 	objName := "obj"
 
 	// Create test bucket
-	err = xl.MakeBucket(bucketName)
+	err = xl.MakeBucketWithLocation(bucketName, "")
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	// Put 500 objects under sane dir
-	for i := 0; i < 500; i++ {
+	// Put 5 objects under sane dir
+	for i := 0; i < 5; i++ {
 		_, err = xl.PutObject(bucketName, "sane/"+objName+strconv.Itoa(i), int64(len("abcd")), bytes.NewReader([]byte("abcd")), nil, "")
 		if err != nil {
 			t.Fatalf("XL Object upload failed: <ERROR> %s", err)
 		}
 	}
 	// Put 500 objects under unsane/subdir dir
-	for i := 0; i < 500; i++ {
+	for i := 0; i < 5; i++ {
 		_, err = xl.PutObject(bucketName, "unsane/subdir/"+objName+strconv.Itoa(i), int64(len("abcd")), bytes.NewReader([]byte("abcd")), nil, "")
 		if err != nil {
 			t.Fatalf("XL Object upload failed: <ERROR> %s", err)
@@ -106,7 +110,7 @@ func TestListObjectsHeal(t *testing.T) {
 
 	// Test ListObjectsHeal when all objects under unsane need healing
 	xlObj := xl.(*xlObjects)
-	for i := 0; i < 500; i++ {
+	for i := 0; i < 5; i++ {
 		if err = xlObj.storageDisks[0].DeleteFile(bucketName, "unsane/subdir/"+objName+strconv.Itoa(i)+"/xl.json"); err != nil {
 			t.Fatal(err)
 		}
@@ -116,24 +120,99 @@ func TestListObjectsHeal(t *testing.T) {
 
 	testCases = []testData{
 		// Test ListObjectsHeal when all objects under unsane/ need to be healed
-		{bucketName, "", "", "", 1000, nil, 500},
+		{bucketName, "", "", "", 1000, nil, 5},
 		// List objects heal under unsane/, should return all elements
-		{bucketName, "unsane/", "", "", 1000, nil, 500},
+		{bucketName, "unsane/", "", "", 1000, nil, 5},
 		// List healing objects under sane/, should return 0
 		{bucketName, "sane/", "", "", 1000, nil, 0},
 		// Max Keys == 200
-		{bucketName, "unsane/", "", "", 200, nil, 200},
+		{bucketName, "unsane/", "", "", 2, nil, 2},
 		// Max key > 1000
-		{bucketName, "unsane/", "", "", 5000, nil, 500},
+		{bucketName, "unsane/", "", "", 5000, nil, 5},
 		// Prefix == Delimiter == "/"
-		{bucketName, "/", "", "/", 5000, nil, 0},
+		{bucketName, "/", "", "/", 1000, nil, 0},
 		// Max Keys == 0
 		{bucketName, "", "", "", 0, nil, 0},
 		// Testing with marker parameter
-		{bucketName, "", "unsane/subdir/" + objName + "0", "", 1000, nil, 499},
+		{bucketName, "", "unsane/subdir/" + objName + "0", "", 1000, nil, 4},
 	}
 	for i, testCase := range testCases {
 		testFunc(testCase, i+1)
 	}
 
+}
+
+// Test for ListUploadsHeal API for XL.
+func TestListUploadsHeal(t *testing.T) {
+	initNSLock(false)
+
+	rootPath, err := newTestConfig(globalMinioDefaultRegion)
+	if err != nil {
+		t.Fatalf("Init Test config failed")
+	}
+	// Remove config directory after the test ends.
+	defer removeAll(rootPath)
+
+	// Create an instance of XL backend.
+	xl, fsDirs, err := prepareXL()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Cleanup backend directories on function return.
+	defer removeRoots(fsDirs)
+
+	bucketName := "bucket"
+	prefix := "prefix"
+	objName := path.Join(prefix, "obj")
+
+	// Create test bucket.
+	err = xl.MakeBucketWithLocation(bucketName, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Create a new multipart upload.
+	uploadID, err := xl.NewMultipartUpload(bucketName, objName, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Upload a part.
+	data := bytes.Repeat([]byte("a"), 1024)
+	_, err = xl.PutObjectPart(bucketName, objName, uploadID, 1,
+		int64(len(data)), bytes.NewReader(data), "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Check if list uploads heal returns any uploads to be healed
+	// incorrectly.
+	listUploadsInfo, err := xl.ListUploadsHeal(bucketName, prefix, "", "", "", 1000)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// All uploads intact nothing to heal.
+	if len(listUploadsInfo.Uploads) != 0 {
+		t.Errorf("Expected no uploads but received %d", len(listUploadsInfo.Uploads))
+	}
+
+	// Delete the part from the first disk to make the upload (and
+	// its part) to appear in upload heal listing.
+	firstDisk := xl.(*xlObjects).storageDisks[0]
+	err = firstDisk.DeleteFile(minioMetaMultipartBucket,
+		filepath.Join(bucketName, objName, uploadID, xlMetaJSONFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	listUploadsInfo, err = xl.ListUploadsHeal(bucketName, prefix, "", "", "", 1000)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// One upload with missing xl.json on first disk.
+	if len(listUploadsInfo.Uploads) != 1 {
+		t.Errorf("Expected 1 upload but received %d", len(listUploadsInfo.Uploads))
+	}
 }

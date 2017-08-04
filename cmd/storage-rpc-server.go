@@ -18,7 +18,6 @@ package cmd
 
 import (
 	"io"
-	"net/rpc"
 	"path"
 	"time"
 
@@ -29,7 +28,7 @@ import (
 // Storage server implements rpc primitives to facilitate exporting a
 // disk over a network.
 type storageServer struct {
-	loginServer
+	AuthRPCServer
 	storage   StorageAPI
 	path      string
 	timestamp time.Time
@@ -38,10 +37,11 @@ type storageServer struct {
 /// Storage operations handlers.
 
 // DiskInfoHandler - disk info handler is rpc wrapper for DiskInfo operation.
-func (s *storageServer) DiskInfoHandler(args *GenericArgs, reply *disk.Info) error {
-	if !isRPCTokenValid(args.Token) {
-		return errInvalidToken
+func (s *storageServer) DiskInfoHandler(args *AuthRPCArgs, reply *disk.Info) error {
+	if err := args.IsAuthenticated(); err != nil {
+		return err
 	}
+
 	info, err := s.storage.DiskInfo()
 	*reply = info
 	return err
@@ -50,18 +50,20 @@ func (s *storageServer) DiskInfoHandler(args *GenericArgs, reply *disk.Info) err
 /// Volume operations handlers.
 
 // MakeVolHandler - make vol handler is rpc wrapper for MakeVol operation.
-func (s *storageServer) MakeVolHandler(args *GenericVolArgs, reply *GenericReply) error {
-	if !isRPCTokenValid(args.Token) {
-		return errInvalidToken
+func (s *storageServer) MakeVolHandler(args *GenericVolArgs, reply *AuthRPCReply) error {
+	if err := args.IsAuthenticated(); err != nil {
+		return err
 	}
+
 	return s.storage.MakeVol(args.Vol)
 }
 
 // ListVolsHandler - list vols handler is rpc wrapper for ListVols operation.
-func (s *storageServer) ListVolsHandler(args *GenericArgs, reply *ListVolsReply) error {
-	if !isRPCTokenValid(args.Token) {
-		return errInvalidToken
+func (s *storageServer) ListVolsHandler(args *AuthRPCArgs, reply *ListVolsReply) error {
+	if err := args.IsAuthenticated(); err != nil {
+		return err
 	}
+
 	vols, err := s.storage.ListVols()
 	if err != nil {
 		return err
@@ -72,9 +74,10 @@ func (s *storageServer) ListVolsHandler(args *GenericArgs, reply *ListVolsReply)
 
 // StatVolHandler - stat vol handler is a rpc wrapper for StatVol operation.
 func (s *storageServer) StatVolHandler(args *GenericVolArgs, reply *VolInfo) error {
-	if !isRPCTokenValid(args.Token) {
-		return errInvalidToken
+	if err := args.IsAuthenticated(); err != nil {
+		return err
 	}
+
 	volInfo, err := s.storage.StatVol(args.Vol)
 	if err != nil {
 		return err
@@ -85,10 +88,11 @@ func (s *storageServer) StatVolHandler(args *GenericVolArgs, reply *VolInfo) err
 
 // DeleteVolHandler - delete vol handler is a rpc wrapper for
 // DeleteVol operation.
-func (s *storageServer) DeleteVolHandler(args *GenericVolArgs, reply *GenericReply) error {
-	if !isRPCTokenValid(args.Token) {
-		return errInvalidToken
+func (s *storageServer) DeleteVolHandler(args *GenericVolArgs, reply *AuthRPCReply) error {
+	if err := args.IsAuthenticated(); err != nil {
+		return err
 	}
+
 	return s.storage.DeleteVol(args.Vol)
 }
 
@@ -96,9 +100,10 @@ func (s *storageServer) DeleteVolHandler(args *GenericVolArgs, reply *GenericRep
 
 // StatFileHandler - stat file handler is rpc wrapper to stat file.
 func (s *storageServer) StatFileHandler(args *StatFileArgs, reply *FileInfo) error {
-	if !isRPCTokenValid(args.Token) {
-		return errInvalidToken
+	if err := args.IsAuthenticated(); err != nil {
+		return err
 	}
+
 	fileInfo, err := s.storage.StatFile(args.Vol, args.Path)
 	if err != nil {
 		return err
@@ -109,9 +114,10 @@ func (s *storageServer) StatFileHandler(args *StatFileArgs, reply *FileInfo) err
 
 // ListDirHandler - list directory handler is rpc wrapper to list dir.
 func (s *storageServer) ListDirHandler(args *ListDirArgs, reply *[]string) error {
-	if !isRPCTokenValid(args.Token) {
-		return errInvalidToken
+	if err := args.IsAuthenticated(); err != nil {
+		return err
 	}
+
 	entries, err := s.storage.ListDir(args.Vol, args.Path)
 	if err != nil {
 		return err
@@ -122,9 +128,10 @@ func (s *storageServer) ListDirHandler(args *ListDirArgs, reply *[]string) error
 
 // ReadAllHandler - read all handler is rpc wrapper to read all storage API.
 func (s *storageServer) ReadAllHandler(args *ReadFileArgs, reply *[]byte) error {
-	if !isRPCTokenValid(args.Token) {
-		return errInvalidToken
+	if err := args.IsAuthenticated(); err != nil {
+		return err
 	}
+
 	buf, err := s.storage.ReadAll(args.Vol, args.Path)
 	if err != nil {
 		return err
@@ -135,8 +142,8 @@ func (s *storageServer) ReadAllHandler(args *ReadFileArgs, reply *[]byte) error 
 
 // ReadFileHandler - read file handler is rpc wrapper to read file.
 func (s *storageServer) ReadFileHandler(args *ReadFileArgs, reply *[]byte) (err error) {
-	if !isRPCTokenValid(args.Token) {
-		return errInvalidToken
+	if err = args.IsAuthenticated(); err != nil {
+		return err
 	}
 
 	var n int64
@@ -152,77 +159,99 @@ func (s *storageServer) ReadFileHandler(args *ReadFileArgs, reply *[]byte) (err 
 	return err
 }
 
-// PrepareFileHandler - prepare file handler is rpc wrapper to prepare file.
-func (s *storageServer) PrepareFileHandler(args *PrepareFileArgs, reply *GenericReply) error {
-	if !isRPCTokenValid(args.Token) {
-		return errInvalidToken
+// ReadFileWithVerifyHandler - read file with verify handler is rpc wrapper to read file with verify.
+func (s *storageServer) ReadFileWithVerifyHandler(args *ReadFileWithVerifyArgs, reply *[]byte) (err error) {
+	if err = args.IsAuthenticated(); err != nil {
+		return err
 	}
+
+	var n int64
+	n, err = s.storage.ReadFileWithVerify(args.Vol, args.Path, args.Offset, args.Buffer,
+		args.Algo, args.ExpectedHash)
+	// Sending an error over the rpc layer, would cause unmarshalling to fail. In situations
+	// when we have short read i.e `io.ErrUnexpectedEOF` treat it as good condition and copy
+	// the buffer properly.
+	if err == io.ErrUnexpectedEOF {
+		// Reset to nil as good condition.
+		err = nil
+	}
+	*reply = args.Buffer[0:n]
+	return err
+}
+
+// PrepareFileHandler - prepare file handler is rpc wrapper to prepare file.
+func (s *storageServer) PrepareFileHandler(args *PrepareFileArgs, reply *AuthRPCReply) error {
+	if err := args.IsAuthenticated(); err != nil {
+		return err
+	}
+
 	return s.storage.PrepareFile(args.Vol, args.Path, args.Size)
 }
 
 // AppendFileHandler - append file handler is rpc wrapper to append file.
-func (s *storageServer) AppendFileHandler(args *AppendFileArgs, reply *GenericReply) error {
-	if !isRPCTokenValid(args.Token) {
-		return errInvalidToken
+func (s *storageServer) AppendFileHandler(args *AppendFileArgs, reply *AuthRPCReply) error {
+	if err := args.IsAuthenticated(); err != nil {
+		return err
 	}
+
 	return s.storage.AppendFile(args.Vol, args.Path, args.Buffer)
 }
 
 // DeleteFileHandler - delete file handler is rpc wrapper to delete file.
-func (s *storageServer) DeleteFileHandler(args *DeleteFileArgs, reply *GenericReply) error {
-	if !isRPCTokenValid(args.Token) {
-		return errInvalidToken
+func (s *storageServer) DeleteFileHandler(args *DeleteFileArgs, reply *AuthRPCReply) error {
+	if err := args.IsAuthenticated(); err != nil {
+		return err
 	}
+
 	return s.storage.DeleteFile(args.Vol, args.Path)
 }
 
 // RenameFileHandler - rename file handler is rpc wrapper to rename file.
-func (s *storageServer) RenameFileHandler(args *RenameFileArgs, reply *GenericReply) error {
-	if !isRPCTokenValid(args.Token) {
-		return errInvalidToken
+func (s *storageServer) RenameFileHandler(args *RenameFileArgs, reply *AuthRPCReply) error {
+	if err := args.IsAuthenticated(); err != nil {
+		return err
 	}
+
 	return s.storage.RenameFile(args.SrcVol, args.SrcPath, args.DstVol, args.DstPath)
 }
 
 // Initialize new storage rpc.
-func newRPCServer(srvConfig serverCmdConfig) (servers []*storageServer, err error) {
-	for _, ep := range srvConfig.endpoints {
-		// e.g server:/mnt/disk1
-		if isLocalStorage(ep) {
-			// Get the posix path.
-			path := getPath(ep)
-			var storage StorageAPI
-			storage, err = newPosix(path)
+func newStorageRPCServer(endpoints EndpointList) (servers []*storageServer, err error) {
+	for _, endpoint := range endpoints {
+		if endpoint.IsLocal {
+			storage, err := newPosix(endpoint.Path)
 			if err != nil && err != errDiskNotFound {
 				return nil, err
 			}
+
 			servers = append(servers, &storageServer{
 				storage: storage,
-				path:    path,
+				path:    endpoint.Path,
 			})
 		}
 	}
+
 	return servers, nil
 }
 
 // registerStorageRPCRouter - register storage rpc router.
-func registerStorageRPCRouters(mux *router.Router, srvCmdConfig serverCmdConfig) error {
+func registerStorageRPCRouters(mux *router.Router, endpoints EndpointList) error {
 	// Initialize storage rpc servers for every disk that is hosted on this node.
-	storageRPCs, err := newRPCServer(srvCmdConfig)
+	storageRPCs, err := newStorageRPCServer(endpoints)
 	if err != nil {
 		return traceError(err)
 	}
 
 	// Create a unique route for each disk exported from this node.
 	for _, stServer := range storageRPCs {
-		storageRPCServer := rpc.NewServer()
+		storageRPCServer := newRPCServer()
 		err = storageRPCServer.RegisterName("Storage", stServer)
 		if err != nil {
 			return traceError(err)
 		}
 		// Add minio storage routes.
-		storageRouter := mux.PathPrefix(reservedBucket).Subrouter()
-		storageRouter.Path(path.Join("/storage", stServer.path)).Handler(storageRPCServer)
+		storageRouter := mux.PathPrefix(minioReservedBucketPath).Subrouter()
+		storageRouter.Path(path.Join(storageRPCPath, stServer.path)).Handler(storageRPCServer)
 	}
 	return nil
 }

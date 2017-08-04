@@ -1,5 +1,5 @@
 /*
- * Minio Cloud Storage, (C) 2016 Minio, Inc.
+ * Minio Cloud Storage, (C) 2016, 2017 Minio, Inc.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -17,9 +17,7 @@
 package cmd
 
 import (
-	"net/url"
 	"testing"
-	"time"
 
 	"github.com/minio/minio/pkg/disk"
 )
@@ -31,26 +29,17 @@ type testStorageRPCServer struct {
 	token     string
 	diskDirs  []string
 	stServer  *storageServer
-	endpoints []*url.URL
+	endpoints EndpointList
 }
 
 func createTestStorageServer(t *testing.T) *testStorageRPCServer {
-	testPath, err := newTestConfig("us-east-1")
+	testPath, err := newTestConfig(globalMinioDefaultRegion)
 	if err != nil {
 		t.Fatalf("unable initialize config file, %s", err)
 	}
 
-	jwt, err := newJWT(defaultInterNodeJWTExpiry, serverConfig.GetCredential())
-	if err != nil {
-		t.Fatalf("unable to get new JWT, %s", err)
-	}
-
-	err = jwt.Authenticate(serverConfig.GetCredential().AccessKeyID, serverConfig.GetCredential().SecretAccessKey)
-	if err != nil {
-		t.Fatalf("unable for JWT to authenticate, %s", err)
-	}
-
-	token, err := jwt.GenerateToken(serverConfig.GetCredential().AccessKeyID)
+	serverCred := serverConfig.GetCredential()
+	token, err := authenticateNode(serverCred.AccessKey, serverCred.SecretKey)
 	if err != nil {
 		t.Fatalf("unable for JWT to generate token, %s", err)
 	}
@@ -60,11 +49,7 @@ func createTestStorageServer(t *testing.T) *testStorageRPCServer {
 		t.Fatalf("unable to create FS backend, %s", err)
 	}
 
-	endpoints, err := parseStorageEndpoints(fsDirs)
-	if err != nil {
-		t.Fatalf("unable to parse storage endpoints, %s", err)
-	}
-
+	endpoints := mustGetNewEndpointList(fsDirs...)
 	storageDisks, err := initStorageDisks(endpoints)
 	if err != nil {
 		t.Fatalf("unable to initialize storage disks, %s", err)
@@ -72,7 +57,7 @@ func createTestStorageServer(t *testing.T) *testStorageRPCServer {
 	stServer := &storageServer{
 		storage:   storageDisks[0],
 		path:      "/disk1",
-		timestamp: time.Now().UTC(),
+		timestamp: UTCNow(),
 	}
 	return &testStorageRPCServer{
 		token:     token,
@@ -96,54 +81,46 @@ func TestStorageRPCInvalidToken(t *testing.T) {
 	defer removeAll(st.configDir)
 
 	storageRPC := st.stServer
-	timestamp := time.Now().UTC()
-	ga := GenericArgs{
-		Token:     st.token,
-		Timestamp: timestamp,
-	}
-	// Construct an invalid token.
-	badga := ga
-	badga.Token = "invalidToken"
 
 	// Following test cases are meant to exercise the invalid
 	// token code path of the storage RPC methods.
-
 	var err error
-	gva := GenericVolArgs{
-		GenericArgs: badga,
+	badAuthRPCArgs := AuthRPCArgs{AuthToken: "invalidToken"}
+	badGenericVolArgs := GenericVolArgs{
+		AuthRPCArgs: badAuthRPCArgs,
 		Vol:         "myvol",
 	}
 	// 1. DiskInfoHandler
 	diskInfoReply := &disk.Info{}
-	err = storageRPC.DiskInfoHandler(&badga, diskInfoReply)
+	err = storageRPC.DiskInfoHandler(&badAuthRPCArgs, diskInfoReply)
 	errorIfInvalidToken(t, err)
 
 	// 2. MakeVolHandler
-	makeVolArgs := &gva
-	makeVolReply := &GenericReply{}
+	makeVolArgs := &badGenericVolArgs
+	makeVolReply := &AuthRPCReply{}
 	err = storageRPC.MakeVolHandler(makeVolArgs, makeVolReply)
 	errorIfInvalidToken(t, err)
 
 	// 3. ListVolsHandler
 	listVolReply := &ListVolsReply{}
-	err = storageRPC.ListVolsHandler(&badga, listVolReply)
+	err = storageRPC.ListVolsHandler(&badAuthRPCArgs, listVolReply)
 	errorIfInvalidToken(t, err)
 
 	// 4. StatVolHandler
 	statVolReply := &VolInfo{}
-	statVolArgs := &gva
+	statVolArgs := &badGenericVolArgs
 	err = storageRPC.StatVolHandler(statVolArgs, statVolReply)
 	errorIfInvalidToken(t, err)
 
 	// 5. DeleteVolHandler
-	deleteVolArgs := &gva
-	deleteVolReply := &GenericReply{}
+	deleteVolArgs := &badGenericVolArgs
+	deleteVolReply := &AuthRPCReply{}
 	err = storageRPC.DeleteVolHandler(deleteVolArgs, deleteVolReply)
 	errorIfInvalidToken(t, err)
 
 	// 6. StatFileHandler
 	statFileArgs := &StatFileArgs{
-		GenericArgs: badga,
+		AuthRPCArgs: badAuthRPCArgs,
 	}
 	statReply := &FileInfo{}
 	err = storageRPC.StatFileHandler(statFileArgs, statReply)
@@ -151,7 +128,7 @@ func TestStorageRPCInvalidToken(t *testing.T) {
 
 	// 7. ListDirHandler
 	listDirArgs := &ListDirArgs{
-		GenericArgs: badga,
+		AuthRPCArgs: badAuthRPCArgs,
 	}
 	listDirReply := &[]string{}
 	err = storageRPC.ListDirHandler(listDirArgs, listDirReply)
@@ -159,7 +136,7 @@ func TestStorageRPCInvalidToken(t *testing.T) {
 
 	// 8. ReadAllHandler
 	readFileArgs := &ReadFileArgs{
-		GenericArgs: badga,
+		AuthRPCArgs: badAuthRPCArgs,
 	}
 	readFileReply := &[]byte{}
 	err = storageRPC.ReadAllHandler(readFileArgs, readFileReply)
@@ -171,33 +148,33 @@ func TestStorageRPCInvalidToken(t *testing.T) {
 
 	// 10. PrepareFileHandler
 	prepFileArgs := &PrepareFileArgs{
-		GenericArgs: badga,
+		AuthRPCArgs: badAuthRPCArgs,
 	}
-	prepFileReply := &GenericReply{}
+	prepFileReply := &AuthRPCReply{}
 	err = storageRPC.PrepareFileHandler(prepFileArgs, prepFileReply)
 	errorIfInvalidToken(t, err)
 
 	// 11. AppendFileHandler
 	appendArgs := &AppendFileArgs{
-		GenericArgs: badga,
+		AuthRPCArgs: badAuthRPCArgs,
 	}
-	appendReply := &GenericReply{}
+	appendReply := &AuthRPCReply{}
 	err = storageRPC.AppendFileHandler(appendArgs, appendReply)
 	errorIfInvalidToken(t, err)
 
 	// 12. DeleteFileHandler
 	delFileArgs := &DeleteFileArgs{
-		GenericArgs: badga,
+		AuthRPCArgs: badAuthRPCArgs,
 	}
-	delFileRely := &GenericReply{}
+	delFileRely := &AuthRPCReply{}
 	err = storageRPC.DeleteFileHandler(delFileArgs, delFileRely)
 	errorIfInvalidToken(t, err)
 
 	// 13. RenameFileHandler
 	renameArgs := &RenameFileArgs{
-		GenericArgs: badga,
+		AuthRPCArgs: badAuthRPCArgs,
 	}
-	renameReply := &GenericReply{}
+	renameReply := &AuthRPCReply{}
 	err = storageRPC.RenameFileHandler(renameArgs, renameReply)
 	errorIfInvalidToken(t, err)
 }

@@ -17,8 +17,6 @@
 package cmd
 
 import (
-	"net/rpc"
-
 	router "github.com/gorilla/mux"
 )
 
@@ -27,25 +25,25 @@ const (
 )
 
 type s3PeerAPIHandlers struct {
-	loginServer
+	AuthRPCServer
 	bms BucketMetaState
 }
 
 func registerS3PeerRPCRouter(mux *router.Router) error {
 	s3PeerHandlers := &s3PeerAPIHandlers{
-		loginServer{},
+		AuthRPCServer{},
 		&localBucketMetaState{
 			ObjectAPI: newObjectLayerFn,
 		},
 	}
 
-	s3PeerRPCServer := rpc.NewServer()
+	s3PeerRPCServer := newRPCServer()
 	err := s3PeerRPCServer.RegisterName("S3", s3PeerHandlers)
 	if err != nil {
 		return traceError(err)
 	}
 
-	s3PeerRouter := mux.NewRoute().PathPrefix(reservedBucket).Subrouter()
+	s3PeerRouter := mux.NewRoute().PathPrefix(minioReservedBucketPath).Subrouter()
 	s3PeerRouter.Path(s3Path).Handler(s3PeerRPCServer)
 	return nil
 }

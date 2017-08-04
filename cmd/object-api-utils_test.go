@@ -41,6 +41,8 @@ func TestIsValidBucketName(t *testing.T) {
 		{"testbucket", true},
 		{"1bucket", true},
 		{"bucket1", true},
+		{"a.b", true},
+		{"ab.a.bc", true},
 		// cases for which test should fail.
 		// passing invalid bucket names.
 		{"------", false},
@@ -59,11 +61,14 @@ func TestIsValidBucketName(t *testing.T) {
 		{"ends-with-a-dot.", false},
 		{"ends-with-a-dash-", false},
 		{"-starts-with-a-dash", false},
-		{"THIS-BEINGS-WITH-UPPERCASe", false},
+		{"THIS-BEGINS-WITH-UPPERCASe", false},
 		{"tHIS-ENDS-WITH-UPPERCASE", false},
-		{"ThisBeginsAndEndsWithUpperCase", false},
+		{"ThisBeginsAndEndsWithUpperCasE", false},
 		{"una ñina", false},
-		{"lalalallalallalalalallalallalala-theString-size-is-greater-than-64", false},
+		{"dash-.may-not-appear-next-to-dot", false},
+		{"dash.-may-not-appear-next-to-dot", false},
+		{"dash-.-may-not-appear-next-to-dot", false},
+		{"lalalallalallalalalallalallalala-thestring-size-is-greater-than-63", false},
 	}
 
 	for i, testCase := range testCases {
@@ -95,12 +100,22 @@ func TestIsValidObjectName(t *testing.T) {
 		{"contains-|-pipe", true},
 		{"contains-\"-quote", true},
 		{"contains-`-tick", true},
+		{"..test", true},
+		{".. test", true},
+		{". test", true},
+		{".test", true},
 		{"There are far too many object names, and far too few bucket names!", true},
 		// cases for which test should fail.
 		// passing invalid object names.
 		{"", false},
 		{"a/b/c/", false},
 		{"/a/b/c", false},
+		{"../../etc", false},
+		{"../../", false},
+		{"/../../etc", false},
+		{" ../etc", false},
+		{"./././", false},
+		{"./etc", false},
 		{"contains-\\-backslash", false},
 		{string([]byte{0xff, 0xfe, 0xfd}), false},
 	}
@@ -172,6 +187,43 @@ func TestGetCompleteMultipartMD5(t *testing.T) {
 		}
 		if errString != test.expectedErr {
 			t.Fatalf("test %d failed: expected: err=%v, got=%v", i+1, test.expectedErr, err)
+		}
+	}
+}
+
+// TestIsMinioBucketName - Tests isMinioBucketName helper function.
+func TestIsMinioMetaBucketName(t *testing.T) {
+	testCases := []struct {
+		bucket string
+		result bool
+	}{
+		// Minio meta bucket.
+		{
+			bucket: minioMetaBucket,
+			result: true,
+		},
+		// Minio meta bucket.
+		{
+			bucket: minioMetaMultipartBucket,
+			result: true,
+		},
+		// Minio meta bucket.
+		{
+			bucket: minioMetaTmpBucket,
+			result: true,
+		},
+		// Normal bucket
+		{
+			bucket: "mybucket",
+			result: false,
+		},
+	}
+
+	for i, test := range testCases {
+		actual := isMinioMetaBucketName(test.bucket)
+		if actual != test.result {
+			t.Errorf("Test %d - expected %v but received %v",
+				i+1, test.result, actual)
 		}
 	}
 }

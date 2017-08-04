@@ -1,4 +1,4 @@
-// +build linux darwin dragonfly freebsd netbsd openbsd
+// +build linux darwin freebsd netbsd openbsd
 
 /*
  * Minio Cloud Storage, (C) 2016 Minio, Inc.
@@ -68,10 +68,6 @@ func parseDirents(dirPath string, buf []byte) (entries []string, err error) {
 		if name == "." || name == ".." {
 			continue
 		}
-		// Skip special files.
-		if hasPosixReservedPrefix(name) {
-			continue
-		}
 
 		switch dirent.Type {
 		case syscall.DT_DIR:
@@ -79,12 +75,12 @@ func parseDirents(dirPath string, buf []byte) (entries []string, err error) {
 		case syscall.DT_REG:
 			entries = append(entries, name)
 		case syscall.DT_LNK, syscall.DT_UNKNOWN:
-			// If its symbolic link, follow the link using os.Stat()
+			// If its symbolic link, follow the link using osStat()
 
 			// On Linux XFS does not implement d_type for on disk
-			// format << v5. Fall back to Stat().
+			// format << v5. Fall back to OsStat().
 			var fi os.FileInfo
-			fi, err = os.Stat(path.Join(dirPath, name))
+			fi, err = osStat(path.Join(dirPath, name))
 			if err != nil {
 				// If file does not exist, we continue and skip it.
 				// Could happen if it was deleted in the middle while

@@ -1,7 +1,7 @@
-// +build linux darwin dragonfly freebsd netbsd openbsd
+// +build !windows
 
 /*
- * Minio Cloud Storage, (C) 2016 Minio, Inc.
+ * Minio Cloud Storage, (C) 2016, 2017 Minio, Inc.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -19,6 +19,12 @@
 package cmd
 
 import "os"
+
+// osStat returns a FileInfo structure describing the named file.
+// If there is an error, it will be of type *PathError.
+func osStat(name string) (os.FileInfo, error) {
+	return os.Stat(name)
+}
 
 // isValidVolname verifies a volname name in accordance with object
 // layer requirements.

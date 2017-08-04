@@ -17,6 +17,7 @@
 package cmd
 
 import (
+	"errors"
 	"hash/crc32"
 	"path"
 	"sync"
@@ -40,10 +41,17 @@ func reduceErrs(errs []error, ignoredErrs []error) (maxCount int, maxErr error) 
 		}
 		errorCounts[err]++
 	}
+
 	max := 0
 	for err, count := range errorCounts {
-		if max < count {
+		switch {
+		case max < count:
 			max = count
+			maxErr = err
+
+		// Prefer `nil` over other error values with the same
+		// number of occurrences.
+		case max == count && err == nil:
 			maxErr = err
 		}
 	}
@@ -82,23 +90,6 @@ func reduceWriteQuorumErrs(errs []error, ignoredErrs []error, writeQuorum int) (
 	return reduceQuorumErrs(errs, ignoredErrs, writeQuorum, errXLWriteQuorum)
 }
 
-// List of all errors which are ignored while verifying quorum.
-var quorumIgnoredErrs = append(baseIgnoredErrs, errDiskAccessDenied)
-
-// Validates if we have quorum based on the errors related to disk only.
-// Returns 'true' if we have quorum, 'false' if we don't.
-func isDiskQuorum(errs []error, minQuorumCount int) bool {
-	var count int
-	errs = errorsCause(errs)
-	for _, err := range errs {
-		// Check if the error can be ignored for quorum verification.
-		if !isErrIgnored(err, quorumIgnoredErrs...) {
-			count++
-		}
-	}
-	return count >= minQuorumCount
-}
-
 // Similar to 'len(slice)' but returns  the actual elements count
 // skipping the unallocated elements.
 func diskCount(disks []StorageAPI) int {
@@ -132,13 +123,13 @@ func hashOrder(key string, cardinality int) []int {
 	return nums
 }
 
-func parseXLStat(xlMetaBuf []byte) (statInfo, error) {
+func parseXLStat(xlMetaBuf []byte) (si statInfo, e error) {
 	// obtain stat info.
 	stat := statInfo{}
 	// fetching modTime.
 	modTime, err := time.Parse(time.RFC3339, gjson.GetBytes(xlMetaBuf, "stat.modTime").String())
 	if err != nil {
-		return statInfo{}, err
+		return si, err
 	}
 	stat.ModTime = modTime
 	// obtain Stat.Size .
@@ -170,7 +161,7 @@ func parseXLErasureInfo(xlMetaBuf []byte) erasureInfo {
 	}
 	erasure.Distribution = distribution
 
-	erasure.Algorithm = erasureResult.Get("algorithm").String()
+	erasure.Algorithm = HashAlgo(erasureResult.Get("algorithm").String())
 	erasure.DataBlocks = int(erasureResult.Get("data").Int())
 	erasure.ParityBlocks = int(erasureResult.Get("parity").Int())
 	erasure.BlockSize = erasureResult.Get("blockSize").Int()
@@ -181,7 +172,7 @@ func parseXLErasureInfo(xlMetaBuf []byte) erasureInfo {
 	for i, checkSumResult := range checkSumsResult {
 		checkSum := checkSumInfo{}
 		checkSum.Name = checkSumResult.Get("name").String()
-		checkSum.Algorithm = checkSumResult.Get("algorithm").String()
+		checkSum.Algorithm = HashAlgo(checkSumResult.Get("algorithm").String())
 		checkSum.Hash = checkSumResult.Get("hash").String()
 		checkSums[i] = checkSum
 	}
@@ -216,7 +207,7 @@ func parseXLMetaMap(xlMetaBuf []byte) map[string]string {
 }
 
 // Constructs XLMetaV1 using `gjson` lib to retrieve each field.
-func xlMetaV1UnmarshalJSON(xlMetaBuf []byte) (xlMetaV1, error) {
+func xlMetaV1UnmarshalJSON(xlMetaBuf []byte) (xmv xlMetaV1, e error) {
 	xlMeta := xlMetaV1{}
 	// obtain version.
 	xlMeta.Version = parseXLVersion(xlMetaBuf)
@@ -225,7 +216,7 @@ func xlMetaV1UnmarshalJSON(xlMetaBuf []byte) (xlMetaV1, error) {
 	// Parse xlMetaV1.Stat .
 	stat, err := parseXLStat(xlMetaBuf)
 	if err != nil {
-		return xlMetaV1{}, err
+		return xmv, err
 	}
 
 	xlMeta.Stat = stat
@@ -256,20 +247,34 @@ func readXLMetaParts(disk StorageAPI, bucket string, object string) ([]objectPar
 }
 
 // read xl.json from the given disk and parse xlV1Meta.Stat and xlV1Meta.Meta using gjson.
-func readXLMetaStat(disk StorageAPI, bucket string, object string) (statInfo, map[string]string, error) {
+func readXLMetaStat(disk StorageAPI, bucket string, object string) (si statInfo, mp map[string]string, e error) {
 	// Reads entire `xl.json`.
 	xlMetaBuf, err := disk.ReadAll(bucket, path.Join(object, xlMetaJSONFile))
 	if err != nil {
-		return statInfo{}, nil, traceError(err)
+		return si, nil, traceError(err)
 	}
+
+	// obtain version.
+	xlVersion := parseXLVersion(xlMetaBuf)
+
+	// obtain format.
+	xlFormat := parseXLFormat(xlMetaBuf)
+
+	// Validate if the xl.json we read is sane, return corrupted format.
+	if !isXLMetaValid(xlVersion, xlFormat) {
+		// For version mismatchs and unrecognized format, return corrupted format.
+		return si, nil, traceError(errCorruptedFormat)
+	}
+
 	// obtain xlMetaV1{}.Meta using `github.com/tidwall/gjson`.
 	xlMetaMap := parseXLMetaMap(xlMetaBuf)
 
 	// obtain xlMetaV1{}.Stat using `github.com/tidwall/gjson`.
 	xlStat, err := parseXLStat(xlMetaBuf)
 	if err != nil {
-		return statInfo{}, nil, traceError(err)
+		return si, nil, traceError(err)
 	}
+
 	// Return structured `xl.json`.
 	return xlStat, xlMetaMap, nil
 }
@@ -322,24 +327,83 @@ func readAllXLMetadata(disks []StorageAPI, bucket, object string) ([]xlMetaV1, [
 	return metadataArray, errs
 }
 
-// Return ordered partsMetadata depeinding on distribution.
-func getOrderedPartsMetadata(distribution []int, partsMetadata []xlMetaV1) (orderedPartsMetadata []xlMetaV1) {
-	orderedPartsMetadata = make([]xlMetaV1, len(partsMetadata))
+// Return shuffled partsMetadata depending on distribution.
+func shufflePartsMetadata(partsMetadata []xlMetaV1, distribution []int) (shuffledPartsMetadata []xlMetaV1) {
+	if distribution == nil {
+		return partsMetadata
+	}
+	shuffledPartsMetadata = make([]xlMetaV1, len(partsMetadata))
+	// Shuffle slice xl metadata for expected distribution.
 	for index := range partsMetadata {
 		blockIndex := distribution[index]
-		orderedPartsMetadata[blockIndex-1] = partsMetadata[index]
+		shuffledPartsMetadata[blockIndex-1] = partsMetadata[index]
 	}
-	return orderedPartsMetadata
+	return shuffledPartsMetadata
 }
 
-// getOrderedDisks - get ordered disks from erasure distribution.
-// returns ordered slice of disks from their actual distribution.
-func getOrderedDisks(distribution []int, disks []StorageAPI) (orderedDisks []StorageAPI) {
-	orderedDisks = make([]StorageAPI, len(disks))
-	// From disks gets ordered disks.
+// shuffleDisks - shuffle input disks slice depending on the
+// erasure distribution. return shuffled slice of disks with
+// their expected distribution.
+func shuffleDisks(disks []StorageAPI, distribution []int) (shuffledDisks []StorageAPI) {
+	if distribution == nil {
+		return disks
+	}
+	shuffledDisks = make([]StorageAPI, len(disks))
+	// Shuffle disks for expected distribution.
 	for index := range disks {
 		blockIndex := distribution[index]
-		orderedDisks[blockIndex-1] = disks[index]
+		shuffledDisks[blockIndex-1] = disks[index]
 	}
-	return orderedDisks
+	return shuffledDisks
+}
+
+// evalDisks - returns a new slice of disks where nil is set if
+// the correspond error in errs slice is not nil
+func evalDisks(disks []StorageAPI, errs []error) []StorageAPI {
+	if len(errs) != len(disks) {
+		errorIf(errors.New("unexpected disks/errors slice length"), "unable to evaluate internal disks")
+		return nil
+	}
+	newDisks := make([]StorageAPI, len(disks))
+	for index := range errs {
+		if errs[index] == nil {
+			newDisks[index] = disks[index]
+		} else {
+			newDisks[index] = nil
+		}
+	}
+	return newDisks
+}
+
+// Errors specifically generated by getPartSizeFromIdx function.
+var (
+	errPartSizeZero  = errors.New("Part size cannot be zero")
+	errPartSizeIndex = errors.New("Part index cannot be smaller than 1")
+)
+
+// getPartSizeFromIdx predicts the part size according to its index. It also
+// returns -1 when totalSize is also -1.
+func getPartSizeFromIdx(totalSize int64, partSize int64, partIndex int) (int64, error) {
+	if partSize == 0 {
+		return 0, traceError(errPartSizeZero)
+	}
+	if partIndex < 1 {
+		return 0, traceError(errPartSizeIndex)
+	}
+	switch totalSize {
+	case -1, 0:
+		return totalSize, nil
+	}
+	// Compute the total count of parts
+	partsCount := totalSize/partSize + 1
+	// Return the part's size
+	switch {
+	case int64(partIndex) < partsCount:
+		return partSize, nil
+	case int64(partIndex) == partsCount:
+		// Size of last part
+		return totalSize % partSize, nil
+	default:
+		return 0, nil
+	}
 }

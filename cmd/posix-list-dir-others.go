@@ -1,4 +1,4 @@
-// +build !linux,!darwin,!openbsd,!freebsd,!netbsd,!dragonfly
+// +build !linux,!darwin,!openbsd,!freebsd,!netbsd
 
 /*
  * Minio Cloud Storage, (C) 2016 Minio, Inc.
@@ -52,14 +52,10 @@ func readDir(dirPath string) (entries []string, err error) {
 			return nil, err
 		}
 		for _, fi := range fis {
-			// Skip special files, if found.
-			if hasPosixReservedPrefix(fi.Name()) {
-				continue
-			}
 			// Stat symbolic link and follow to get the final value.
 			if fi.Mode()&os.ModeSymlink == os.ModeSymlink {
 				var st os.FileInfo
-				st, err = os.Stat(preparePath(path.Join(dirPath, fi.Name())))
+				st, err = osStat(preparePath(path.Join(dirPath, fi.Name())))
 				if err != nil {
 					errorIf(err, "Unable to stat path %s", path.Join(dirPath, fi.Name()))
 					continue

@@ -22,69 +22,23 @@ import (
 	router "github.com/gorilla/mux"
 )
 
-func newObjectLayerFn() ObjectLayer {
-	globalObjLayerMutex.Lock()
-	defer globalObjLayerMutex.Unlock()
-	return globalObjectAPI
-}
-
-// newObjectLayer - initialize any object layer depending on the number of disks.
-func newObjectLayer(storageDisks []StorageAPI) (ObjectLayer, error) {
-	var objAPI ObjectLayer
-	var err error
-	if len(storageDisks) == 1 {
-		// Initialize FS object layer.
-		objAPI, err = newFSObjects(storageDisks[0])
-	} else {
-		// Initialize XL object layer.
-		objAPI, err = newXLObjects(storageDisks)
-	}
-	if err != nil {
-		return nil, err
-	}
-
-	// The following actions are performed here, so that any
-	// requests coming in early in the bootup sequence don't fail
-	// unexpectedly - e.g. if initEventNotifier was initialized
-	// after this function completes, an event could be generated
-	// before the notification system is ready, causing event
-	// drops or crashes.
-
-	// Migrate bucket policy from configDir to .minio.sys/buckets/
-	err = migrateBucketPolicyConfig(objAPI)
-	if err != nil {
-		errorIf(err, "Unable to migrate bucket policy from config directory")
-		return nil, err
-	}
-
-	err = cleanupOldBucketPolicyConfigs()
-	if err != nil {
-		errorIf(err, "Unable to clean up bucket policy from config directory.")
-		return nil, err
-	}
-
-	// Initialize and load bucket policies.
-	err = initBucketPolicies(objAPI)
-	fatalIf(err, "Unable to load all bucket policies.")
-
-	// Initialize a new event notifier.
-	err = initEventNotifier(objAPI)
-	fatalIf(err, "Unable to initialize event notification.")
-
-	// Success.
-	return objAPI, nil
+func newObjectLayerFn() (layer ObjectLayer) {
+	globalObjLayerMutex.RLock()
+	layer = globalObjectAPI
+	globalObjLayerMutex.RUnlock()
+	return
 }
 
 // Composed function registering routers for only distributed XL setup.
-func registerDistXLRouters(mux *router.Router, srvCmdConfig serverCmdConfig) error {
+func registerDistXLRouters(mux *router.Router, endpoints EndpointList) error {
 	// Register storage rpc router only if its a distributed setup.
-	err := registerStorageRPCRouters(mux, srvCmdConfig)
+	err := registerStorageRPCRouters(mux, endpoints)
 	if err != nil {
 		return err
 	}
 
 	// Register distributed namespace lock.
-	err = registerDistNSLockRouter(mux, srvCmdConfig)
+	err = registerDistNSLockRouter(mux, endpoints)
 	if err != nil {
 		return err
 	}
@@ -100,14 +54,20 @@ func registerDistXLRouters(mux *router.Router, srvCmdConfig serverCmdConfig) err
 }
 
 // configureServer handler returns final handler for the http server.
-func configureServerHandler(srvCmdConfig serverCmdConfig) (http.Handler, error) {
+func configureServerHandler(endpoints EndpointList) (http.Handler, error) {
 	// Initialize router. `SkipClean(true)` stops gorilla/mux from
 	// normalizing URL path minio/minio#3256
 	mux := router.NewRouter().SkipClean(true)
 
 	// Initialize distributed NS lock.
 	if globalIsDistXL {
-		registerDistXLRouters(mux, srvCmdConfig)
+		registerDistXLRouters(mux, endpoints)
+	}
+
+	// Add Admin RPC router
+	err := registerAdminRPCRouter(mux)
+	if err != nil {
+		return nil, err
 	}
 
 	// Register web router when its enabled.
@@ -117,11 +77,18 @@ func configureServerHandler(srvCmdConfig serverCmdConfig) (http.Handler, error) 
 		}
 	}
 
+	// Add Admin router.
+	registerAdminRouter(mux)
+
 	// Add API router.
 	registerAPIRouter(mux)
 
 	// List of some generic handlers which are applied for all incoming requests.
 	var handlerFns = []HandlerFunc{
+		// Validate all the incoming paths.
+		setPathValidityHandler,
+		// Network statistics
+		setHTTPStatsHandler,
 		// Limits all requests size to a maximum fixed limit
 		setRequestSizeLimitHandler,
 		// Adds 'crossdomain.xml' policy handler to serve legacy flash clients.

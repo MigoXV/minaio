@@ -21,7 +21,6 @@ import (
 	"io/ioutil"
 	"reflect"
 	"sort"
-	"strings"
 	"testing"
 	"time"
 )
@@ -135,7 +134,7 @@ func testTreeWalkPrefix(t *testing.T, listDir listDirFunc, isLeaf isLeafFunc) {
 
 	// Check if all entries received on the channel match the prefix.
 	for res := range twResultCh {
-		if !strings.HasPrefix(res.entry, prefix) {
+		if !hasPrefix(res.entry, prefix) {
 			t.Errorf("Entry %s doesn't match prefix %s", res.entry, prefix)
 		}
 	}
@@ -161,14 +160,11 @@ func testTreeWalkMarker(t *testing.T, listDir listDirFunc, isLeaf isLeafFunc) {
 
 // Test tree-walk.
 func TestTreeWalk(t *testing.T) {
-	fsDir, err := ioutil.TempDir("", "minio-")
+	fsDir, err := ioutil.TempDir(globalTestTmpDir, "minio-")
 	if err != nil {
 		t.Fatalf("Unable to create tmp directory: %s", err)
 	}
-	endpoints, err := parseStorageEndpoints([]string{fsDir})
-	if err != nil {
-		t.Fatalf("Unexpected error %s", err)
-	}
+	endpoints := mustGetNewEndpointList(fsDir)
 	disk, err := newStorageAPI(endpoints[0])
 	if err != nil {
 		t.Fatalf("Unable to create StorageAPI: %s", err)
@@ -187,7 +183,7 @@ func TestTreeWalk(t *testing.T) {
 	}
 
 	isLeaf := func(volume, prefix string) bool {
-		return !strings.HasSuffix(prefix, slashSeparator)
+		return !hasSuffix(prefix, slashSeparator)
 	}
 	listDir := listDirFactory(isLeaf, xlTreeWalkIgnoredErrs, disk)
 	// Simple test for prefix based walk.
@@ -202,14 +198,11 @@ func TestTreeWalk(t *testing.T) {
 
 // Test if tree walk go-routine exits cleanly if tree walk is aborted because of timeout.
 func TestTreeWalkTimeout(t *testing.T) {
-	fsDir, err := ioutil.TempDir("", "minio-")
+	fsDir, err := ioutil.TempDir(globalTestTmpDir, "minio-")
 	if err != nil {
 		t.Fatalf("Unable to create tmp directory: %s", err)
 	}
-	endpoints, err := parseStorageEndpoints([]string{fsDir})
-	if err != nil {
-		t.Fatalf("Unexpected error %s", err)
-	}
+	endpoints := mustGetNewEndpointList(fsDir)
 	disk, err := newStorageAPI(endpoints[0])
 	if err != nil {
 		t.Fatalf("Unable to create StorageAPI: %s", err)
@@ -225,7 +218,7 @@ func TestTreeWalkTimeout(t *testing.T) {
 	}
 
 	isLeaf := func(volume, prefix string) bool {
-		return !strings.HasSuffix(prefix, slashSeparator)
+		return !hasSuffix(prefix, slashSeparator)
 	}
 	listDir := listDirFactory(isLeaf, xlTreeWalkIgnoredErrs, disk)
 
@@ -277,34 +270,31 @@ func TestListDir(t *testing.T) {
 	file1 := "file1"
 	file2 := "file2"
 	// Create two backend directories fsDir1 and fsDir2.
-	fsDir1, err := ioutil.TempDir("", "minio-")
+	fsDir1, err := ioutil.TempDir(globalTestTmpDir, "minio-")
 	if err != nil {
 		t.Errorf("Unable to create tmp directory: %s", err)
 	}
-	fsDir2, err := ioutil.TempDir("", "minio-")
+	fsDir2, err := ioutil.TempDir(globalTestTmpDir, "minio-")
 	if err != nil {
 		t.Errorf("Unable to create tmp directory: %s", err)
-	}
-
-	endpoints, err := parseStorageEndpoints([]string{fsDir1, fsDir2})
-	if err != nil {
-		t.Fatalf("Unexpected error %s", err)
 	}
 
 	// Create two StorageAPIs disk1 and disk2.
+	endpoints := mustGetNewEndpointList(fsDir1)
 	disk1, err := newStorageAPI(endpoints[0])
 	if err != nil {
 		t.Errorf("Unable to create StorageAPI: %s", err)
 	}
 
-	disk2, err := newStorageAPI(endpoints[1])
+	endpoints = mustGetNewEndpointList(fsDir2)
+	disk2, err := newStorageAPI(endpoints[0])
 	if err != nil {
 		t.Errorf("Unable to create StorageAPI: %s", err)
 	}
 
 	// create listDir function.
 	listDir := listDirFactory(func(volume, prefix string) bool {
-		return !strings.HasSuffix(prefix, slashSeparator)
+		return !hasSuffix(prefix, slashSeparator)
 	}, xlTreeWalkIgnoredErrs, disk1, disk2)
 
 	// Create file1 in fsDir1 and file2 in fsDir2.
@@ -349,10 +339,12 @@ func TestListDir(t *testing.T) {
 	if err != nil {
 		t.Error(err)
 	}
-	// None of the disks are available, should get errDiskNotFound.
+	// None of the disks are available, should get
+	// errDiskNotFound. Since errDiskNotFound is an ignored error,
+	// we should get nil.
 	_, _, err = listDir(volume, "", "")
-	if errorCause(err) != errDiskNotFound {
-		t.Error("expected errDiskNotFound error.")
+	if err != nil {
+		t.Errorf("expected nil error but found %v.", err)
 	}
 }
 
@@ -360,15 +352,12 @@ func TestListDir(t *testing.T) {
 // without recursively traversing prefixes.
 func TestRecursiveTreeWalk(t *testing.T) {
 	// Create a backend directories fsDir1.
-	fsDir1, err := ioutil.TempDir("", "minio-")
+	fsDir1, err := ioutil.TempDir(globalTestTmpDir, "minio-")
 	if err != nil {
 		t.Fatalf("Unable to create tmp directory: %s", err)
 	}
 
-	endpoints, err := parseStorageEndpoints([]string{fsDir1})
-	if err != nil {
-		t.Fatalf("Unexpected error %s", err)
-	}
+	endpoints := mustGetNewEndpointList(fsDir1)
 	disk1, err := newStorageAPI(endpoints[0])
 	if err != nil {
 		t.Fatalf("Unable to create StorageAPI: %s", err)
@@ -376,7 +365,7 @@ func TestRecursiveTreeWalk(t *testing.T) {
 
 	// Simple isLeaf check, returns true if there is no trailing "/"
 	isLeaf := func(volume, prefix string) bool {
-		return !strings.HasSuffix(prefix, slashSeparator)
+		return !hasSuffix(prefix, slashSeparator)
 	}
 
 	// Create listDir function.
@@ -470,15 +459,12 @@ func TestRecursiveTreeWalk(t *testing.T) {
 
 func TestSortedness(t *testing.T) {
 	// Create a backend directories fsDir1.
-	fsDir1, err := ioutil.TempDir("", "minio-")
+	fsDir1, err := ioutil.TempDir(globalTestTmpDir, "minio-")
 	if err != nil {
 		t.Errorf("Unable to create tmp directory: %s", err)
 	}
 
-	endpoints, err := parseStorageEndpoints([]string{fsDir1})
-	if err != nil {
-		t.Fatalf("Unexpected error %s", err)
-	}
+	endpoints := mustGetNewEndpointList(fsDir1)
 	disk1, err := newStorageAPI(endpoints[0])
 	if err != nil {
 		t.Fatalf("Unable to create StorageAPI: %s", err)
@@ -486,7 +472,7 @@ func TestSortedness(t *testing.T) {
 
 	// Simple isLeaf check, returns true if there is no trailing "/"
 	isLeaf := func(volume, prefix string) bool {
-		return !strings.HasSuffix(prefix, slashSeparator)
+		return !hasSuffix(prefix, slashSeparator)
 	}
 	// Create listDir function.
 	listDir := listDirFactory(isLeaf, xlTreeWalkIgnoredErrs, disk1)
@@ -548,22 +534,19 @@ func TestSortedness(t *testing.T) {
 
 func TestTreeWalkIsEnd(t *testing.T) {
 	// Create a backend directories fsDir1.
-	fsDir1, err := ioutil.TempDir("", "minio-")
+	fsDir1, err := ioutil.TempDir(globalTestTmpDir, "minio-")
 	if err != nil {
 		t.Errorf("Unable to create tmp directory: %s", err)
 	}
 
-	endpoints, err := parseStorageEndpoints([]string{fsDir1})
-	if err != nil {
-		t.Fatalf("Unexpected error %s", err)
-	}
+	endpoints := mustGetNewEndpointList(fsDir1)
 	disk1, err := newStorageAPI(endpoints[0])
 	if err != nil {
 		t.Fatalf("Unable to create StorageAPI: %s", err)
 	}
 
 	isLeaf := func(volume, prefix string) bool {
-		return !strings.HasSuffix(prefix, slashSeparator)
+		return !hasSuffix(prefix, slashSeparator)
 	}
 	// Create listDir function.
 	listDir := listDirFactory(isLeaf, xlTreeWalkIgnoredErrs, disk1)

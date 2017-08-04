@@ -1,4 +1,4 @@
-# Distributed Minio Quickstart Guide [![Gitter](https://badges.gitter.im/Join%20Chat.svg)](https://gitter.im/minio/minio?utm_source=badge&utm_medium=badge&utm_campaign=pr-badge&utm_content=badge) [![Go Report Card](https://goreportcard.com/badge/minio/minio)](https://goreportcard.com/report/minio/minio) [![Docker Pulls](https://img.shields.io/docker/pulls/minio/minio.svg?maxAge=604800)](https://hub.docker.com/r/minio/minio/) [![codecov](https://codecov.io/gh/minio/minio/branch/master/graph/badge.svg)](https://codecov.io/gh/minio/minio)
+# Distributed Minio Quickstart Guide [![Slack](https://slack.minio.io/slack?type=svg)](https://slack.minio.io) [![Go Report Card](https://goreportcard.com/badge/minio/minio)](https://goreportcard.com/report/minio/minio) [![Docker Pulls](https://img.shields.io/docker/pulls/minio/minio.svg?maxAge=604800)](https://hub.docker.com/r/minio/minio/) [![codecov](https://codecov.io/gh/minio/minio/branch/master/graph/badge.svg)](https://codecov.io/gh/minio/minio)
 
 Minio in distributed mode lets you pool multiple drives (even on different machines) into a single object storage server. As drives are distributed across several nodes, distributed Minio can withstand multiple node failures and yet ensure full data protection.
 
@@ -22,41 +22,63 @@ As with Minio in stand-alone mode, distributed Minio has a per tenant limit of m
 
 Note that with distributed Minio you can play around with the number of nodes and drives as long as the limits are adhered to. For example, you can have 2 nodes with 4 drives each, 4 nodes with 4 drives each, 8 nodes with 2 drives each, and so on.
 
+### Consistency Guarantees
+
+Minio follows strict **read-after-write** consistency model for all i/o operations both in distributed and standalone modes.
+
 # Get started
 
 If you're aware of stand-alone Minio set up, the process remains largely the same, as the Minio server automatically switches to stand-alone or distributed mode, depending on the command line parameters.
 
 ## 1. Prerequisites
 
-Install Minio - [Minio Quickstart Guide](https://docs.minio.io/docs/minio).
+Install Minio - [Minio Quickstart Guide](https://docs.minio.io/docs/minio-quickstart-guide).
 
 ## 2. Run distributed Minio
 
 To start a distributed Minio instance, you just need to pass drive locations as parameters to the minio server command. Then, you’ll need to run the same command on all the participating nodes.
 
-It is important to note here that all the nodes running distributed Minio need to have same access key and secret key. Otherwise nodes won't connect. To achieve this, you need to export access key and secret key as environment variables on all the nodes before executing Minio server command.
+*Note* 
 
-Below examples will clarify further:
+- All the nodes running distributed Minio need to have same access key and secret key for the nodes to connect. To achieve this, you need to export access key and secret key as environment variables on all the nodes before executing Minio server command.
+- Disks used for Minio distributed should be fresh with no pre-existing data. 
+- The IP addresses and drive paths below are for demonstration purposes only, you need to replace these with the actual IP addresses and drive paths/folders.
+- Servers running distributed Minio instances should be less than 3 seconds apart. You can use [NTP](http://www.ntp.org/) as a best practice to ensure consistent times across servers. 
+- Running Distributed Minio on Windows is experimental as of now. Please proceed with caution. 
 
 Example 1: Start distributed Minio instance with 1 drive each on 8 nodes, by running this command on all the 8 nodes.
 
+#### GNU/Linux and macOS
+
 ```shell
-$ export MINIO_ACCESS_KEY=<ACCESS_KEY>
-$ export MINIO_SECRET_KEY=<SECRET_KEY>
-$ minio server http://192.168.1.11/export1 http://192.168.1.12/export2 \
+export MINIO_ACCESS_KEY=<ACCESS_KEY>
+export MINIO_SECRET_KEY=<SECRET_KEY>
+minio server http://192.168.1.11/export1 http://192.168.1.12/export2 \
                http://192.168.1.13/export3 http://192.168.1.14/export4 \
                http://192.168.1.15/export5 http://192.168.1.16/export6 \
                http://192.168.1.17/export7 http://192.168.1.18/export8
 ```
+#### Windows 
 
-![Distributed Minio, 8 nodes with 1 disk each](https://raw.githubusercontent.com/minio/minio/master/docs/screenshots/Architecture-diagram_distributed_8.png)
+```cmd
+set MINIO_ACCESS_KEY=<ACCESS_KEY>
+set MINIO_SECRET_KEY=<SECRET_KEY>
+minio.exe server http://192.168.1.11/C:/data http://192.168.1.12/C:/data ^
+                  http://192.168.1.13/C:/data http://192.168.1.14/C:/data ^
+                  http://192.168.1.15/C:/data http://192.168.1.16/C:/data ^
+                  http://192.168.1.17/C:/data http://192.168.1.18/C:/data
+```
+
+![Distributed Minio, 8 nodes with 1 disk each](https://github.com/minio/minio/blob/master/docs/screenshots/Architecture-diagram_distributed_8.jpg?raw=true)
 
 Example 2: Start distributed Minio instance with 4 drives each on 4 nodes, by running this command on all the 4 nodes.
 
+#### GNU/Linux and macOS
+
 ```shell
-$ export MINIO_ACCESS_KEY=<ACCESS_KEY>
-$ export MINIO_SECRET_KEY=<SECRET_KEY>
-$ minio server http://192.168.1.11/export1 http://192.168.1.11/export2 \
+export MINIO_ACCESS_KEY=<ACCESS_KEY>
+export MINIO_SECRET_KEY=<SECRET_KEY>
+minio server http://192.168.1.11/export1 http://192.168.1.11/export2 \
                http://192.168.1.11/export3 http://192.168.1.11/export4 \
                http://192.168.1.12/export1 http://192.168.1.12/export2 \
                http://192.168.1.12/export3 http://192.168.1.12/export4 \
@@ -66,9 +88,22 @@ $ minio server http://192.168.1.11/export1 http://192.168.1.11/export2 \
                http://192.168.1.14/export3 http://192.168.1.14/export4
 ```
 
-![Distributed Minio, 4 nodes with 4 disks each](https://raw.githubusercontent.com/minio/minio/master/docs/screenshots/Architecture-diagram_distributed_16.png)
+#### Windows
 
-Note that these IP addresses and drive paths are for demonstration purposes only, you need to replace these with the actual IP addresses and drive paths.
+```cmd
+set MINIO_ACCESS_KEY=<ACCESS_KEY>
+set MINIO_SECRET_KEY=<SECRET_KEY>
+minio.exe server http://192.168.1.11/C:/data1 http://192.168.1.11/C:/data2 ^
+                  http://192.168.1.11/C:/data3 http://192.168.1.11/C:/data4 ^
+                  http://192.168.1.12/C:/data1 http://192.168.1.12/C:/data2 ^
+                  http://192.168.1.12/C:/data3 http://192.168.1.12/C:/data4 ^
+                  http://192.168.1.13/C:/data1 http://192.168.1.13/C:/data2 ^
+                  http://192.168.1.13/C:/data3 http://192.168.1.13/C:/data4 ^                  
+                  http://192.168.1.14/C:/data1 http://192.168.1.14/C:/data2 ^
+                  http://192.168.1.14/C:/data3 http://192.168.1.14/C:/data4
+```
+
+![Distributed Minio, 4 nodes with 4 disks each](https://github.com/minio/minio/blob/master/docs/screenshots/Architecture-diagram_distributed_16.jpg?raw=true)
 
 ## 3. Test your setup
 

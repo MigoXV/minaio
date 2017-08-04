@@ -18,7 +18,6 @@ package cmd
 
 import (
 	"errors"
-	"net/url"
 	pathutil "path"
 	"sync"
 
@@ -28,32 +27,57 @@ import (
 // Global name space lock.
 var globalNSMutex *nsLockMap
 
+// Global lock servers
+var globalLockServers []*lockServer
+
+// RWLocker - locker interface extends sync.Locker
+// to introduce RLock, RUnlock.
+type RWLocker interface {
+	sync.Locker
+	RLock()
+	RUnlock()
+}
+
 // Initialize distributed locking only in case of distributed setup.
-// Returns if the setup is distributed or not on success.
-func initDsyncNodes(eps []*url.URL) error {
+// Returns lock clients and the node index for the current server.
+func newDsyncNodes(endpoints EndpointList) (clnts []dsync.NetLocker, myNode int) {
 	cred := serverConfig.GetCredential()
-	// Initialize rpc lock client information only if this instance is a distributed setup.
-	clnts := make([]dsync.RPC, len(eps))
-	myNode := -1
-	for index, ep := range eps {
-		if ep == nil {
-			return errInvalidArgument
+	clnts = make([]dsync.NetLocker, len(endpoints))
+	myNode = -1
+	for index, endpoint := range endpoints {
+		if !endpoint.IsLocal {
+			// For a remote endpoints setup a lock RPC client.
+			clnts[index] = newLockRPCClient(authConfig{
+				accessKey:       cred.AccessKey,
+				secretKey:       cred.SecretKey,
+				serverAddr:      endpoint.Host,
+				secureConn:      globalIsSSL,
+				serviceEndpoint: pathutil.Join(minioReservedBucketPath, lockServicePath, endpoint.Path),
+				serviceName:     lockServiceName,
+			})
+			continue
 		}
-		clnts[index] = newAuthClient(&authConfig{
-			accessKey: cred.AccessKeyID,
-			secretKey: cred.SecretAccessKey,
-			// Construct a new dsync server addr.
-			secureConn: isSSL(),
-			address:    ep.Host,
-			// Construct a new rpc path for the endpoint.
-			path:        pathutil.Join(lockRPCPath, getPath(ep)),
-			loginMethod: "Dsync.LoginHandler",
-		})
-		if isLocalStorage(ep) && myNode == -1 {
+
+		// Local endpoint
+		if myNode == -1 {
 			myNode = index
 		}
+		// For a local endpoint, setup a local lock server to
+		// avoid network requests.
+		localLockServer := lockServer{
+			AuthRPCServer: AuthRPCServer{},
+			ll: localLocker{
+				mutex:           sync.Mutex{},
+				serviceEndpoint: endpoint.Path,
+				serverAddr:      endpoint.Host,
+				lockMap:         make(map[string][]lockRequesterInfo),
+			},
+		}
+		globalLockServers = append(globalLockServers, &localLockServer)
+		clnts[index] = &(localLockServer.ll)
 	}
-	return dsync.SetNodesWithClients(clnts, myNode)
+
+	return clnts, myNode
 }
 
 // initNSLock - initialize name space lock map.
@@ -61,18 +85,12 @@ func initNSLock(isDistXL bool) {
 	globalNSMutex = &nsLockMap{
 		isDistXL: isDistXL,
 		lockMap:  make(map[nsParam]*nsLock),
+		counters: &lockStat{},
 	}
 
 	// Initialize nsLockMap with entry for instrumentation information.
 	// Entries of <volume,path> -> stateInfo of locks
 	globalNSMutex.debugLockMap = make(map[nsParam]*debugLockInfoPerVolumePath)
-}
-
-// RWLocker - interface that any read-write locking library should implement.
-type RWLocker interface {
-	sync.Locker
-	RLock()
-	RUnlock()
 }
 
 // nsParam - carries name space resource.
@@ -91,13 +109,10 @@ type nsLock struct {
 // Unlock, RLock and RUnlock.
 type nsLockMap struct {
 	// Lock counter used for lock debugging.
-	globalLockCounter  int64                                   // Total locks held.
-	blockedCounter     int64                                   // Total operations blocked waiting for locks.
-	runningLockCounter int64                                   // Total locks held but not released yet.
-	debugLockMap       map[nsParam]*debugLockInfoPerVolumePath // Info for instrumentation on locks.
+	counters     *lockStat
+	debugLockMap map[nsParam]*debugLockInfoPerVolumePath // Info for instrumentation on locks.
 
-	// Indicates whether the locking service is part
-	// of a distributed setup or not.
+	// Indicates if namespace is part of a distributed setup.
 	isDistXL     bool
 	lockMap      map[nsParam]*nsLock
 	lockMapMutex sync.Mutex
@@ -196,7 +211,7 @@ func (n *nsLockMap) unlock(volume, path, opsID string, readLock bool) {
 func (n *nsLockMap) Lock(volume, path, opsID string) {
 	readLock := false // This is a write lock.
 
-	lockSource := callerSource() // Useful for debugging
+	lockSource := getSource() // Useful for debugging
 	n.lock(volume, path, lockSource, opsID, readLock)
 }
 
@@ -210,7 +225,7 @@ func (n *nsLockMap) Unlock(volume, path, opsID string) {
 func (n *nsLockMap) RLock(volume, path, opsID string) {
 	readLock := true
 
-	lockSource := callerSource() // Useful for debugging
+	lockSource := getSource() // Useful for debugging
 	n.lock(volume, path, lockSource, opsID, readLock)
 }
 
@@ -246,51 +261,49 @@ func (n *nsLockMap) ForceUnlock(volume, path string) {
 	if _, found := n.lockMap[param]; found {
 		// Remove lock from the map.
 		delete(n.lockMap, param)
-
-		// delete the lock state entry for given
-		// <volume, path> pair.
-		err := n.deleteLockInfoEntryForVolumePath(param)
-		if err != nil {
-			errorIf(err, "Failed to delete lock info entry")
-		}
 	}
+
+	// delete the lock state entry for given
+	// <volume, path> pair. Ignore error as there
+	// is no way to report it back
+	n.deleteLockInfoEntryForVolumePath(param)
 }
 
 // lockInstance - frontend/top-level interface for namespace locks.
 type lockInstance struct {
-	n                   *nsLockMap
+	ns                  *nsLockMap
 	volume, path, opsID string
 }
 
 // NewNSLock - returns a lock instance for a given volume and
 // path. The returned lockInstance object encapsulates the nsLockMap,
 // volume, path and operation ID.
-func (n *nsLockMap) NewNSLock(volume, path string) *lockInstance {
+func (n *nsLockMap) NewNSLock(volume, path string) RWLocker {
 	return &lockInstance{n, volume, path, getOpsID()}
 }
 
 // Lock - block until write lock is taken.
 func (li *lockInstance) Lock() {
-	lockSource := callerSource()
+	lockSource := getSource()
 	readLock := false
-	li.n.lock(li.volume, li.path, lockSource, li.opsID, readLock)
+	li.ns.lock(li.volume, li.path, lockSource, li.opsID, readLock)
 }
 
 // Unlock - block until write lock is released.
 func (li *lockInstance) Unlock() {
 	readLock := false
-	li.n.unlock(li.volume, li.path, li.opsID, readLock)
+	li.ns.unlock(li.volume, li.path, li.opsID, readLock)
 }
 
 // RLock - block until read lock is taken.
 func (li *lockInstance) RLock() {
-	lockSource := callerSource()
+	lockSource := getSource()
 	readLock := true
-	li.n.lock(li.volume, li.path, lockSource, li.opsID, readLock)
+	li.ns.lock(li.volume, li.path, lockSource, li.opsID, readLock)
 }
 
 // RUnlock - block until read lock is released.
 func (li *lockInstance) RUnlock() {
 	readLock := true
-	li.n.unlock(li.volume, li.path, li.opsID, readLock)
+	li.ns.unlock(li.volume, li.path, li.opsID, readLock)
 }

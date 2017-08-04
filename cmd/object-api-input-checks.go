@@ -16,11 +16,7 @@
 
 package cmd
 
-import (
-	"strings"
-
-	"github.com/skyrings/skyring-common/tools/uuid"
-)
+import "github.com/skyrings/skyring-common/tools/uuid"
 
 // Checks on GetObject arguments, bucket and object.
 func checkGetObjArgs(bucket, object string) error {
@@ -40,6 +36,10 @@ func checkBucketAndObjectNames(bucket, object string) error {
 	}
 	// Verify if object is valid.
 	if !IsValidObjectName(object) {
+		// Objects with "/" are invalid, verify to return a different error.
+		if hasSuffix(object, slashSeparator) || hasPrefix(object, slashSeparator) {
+			return traceError(ObjectNotFound{Bucket: bucket, Object: object})
+		}
 		return traceError(ObjectNameInvalid{Bucket: bucket, Object: object})
 	}
 	return nil
@@ -69,7 +69,7 @@ func checkListObjsArgs(bucket, prefix, marker, delimiter string, obj ObjectLayer
 		})
 	}
 	// Verify if marker has prefix.
-	if marker != "" && !strings.HasPrefix(marker, prefix) {
+	if marker != "" && !hasPrefix(marker, prefix) {
 		return traceError(InvalidMarkerPrefixCombination{
 			Marker: marker,
 			Prefix: prefix,
@@ -84,7 +84,7 @@ func checkListMultipartArgs(bucket, prefix, keyMarker, uploadIDMarker, delimiter
 		return err
 	}
 	if uploadIDMarker != "" {
-		if strings.HasSuffix(keyMarker, slashSeparator) {
+		if hasSuffix(keyMarker, slashSeparator) {
 			return traceError(InvalidUploadIDKeyCombination{
 				UploadIDMarker: uploadIDMarker,
 				KeyMarker:      keyMarker,
@@ -155,7 +155,7 @@ func checkBucketExist(bucket string, obj ObjectLayer) error {
 	}
 	_, err := obj.GetBucketInfo(bucket)
 	if err != nil {
-		return BucketNotFound{Bucket: bucket}
+		return errorCause(err)
 	}
 	return nil
 }

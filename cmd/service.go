@@ -19,7 +19,6 @@ package cmd
 import (
 	"os"
 	"os/exec"
-	"syscall"
 )
 
 // Type of service signals currently supported.
@@ -41,7 +40,7 @@ var globalServiceDoneCh chan struct{}
 // Initialize service mutex once.
 func init() {
 	globalServiceDoneCh = make(chan struct{}, 1)
-	globalServiceSignalCh = make(chan serviceSignal, 1)
+	globalServiceSignalCh = make(chan serviceSignal)
 }
 
 // restartProcess starts a new process passing it the active fd's. It
@@ -62,55 +61,4 @@ func restartProcess() error {
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
 	return cmd.Start()
-}
-
-// Handles all serviceSignal and execute service functions.
-func (m *ServerMux) handleServiceSignals() error {
-	// Custom exit function
-	runExitFn := func(err error) {
-		// If global profiler is set stop before we exit.
-		if globalProfiler != nil {
-			globalProfiler.Stop()
-		}
-
-		// Call user supplied user exit function
-		fatalIf(err, "Unable to gracefully complete service operation.")
-
-		// We are usually done here, close global service done channel.
-		globalServiceDoneCh <- struct{}{}
-	}
-
-	// Start listening on service signal. Monitor signals.
-	trapCh := signalTrap(os.Interrupt, syscall.SIGTERM)
-	for {
-		select {
-		case <-trapCh:
-			// Initiate graceful stop.
-			globalServiceSignalCh <- serviceStop
-		case signal := <-globalServiceSignalCh:
-			switch signal {
-			case serviceStatus:
-				/// We don't do anything for this.
-			case serviceRestart:
-				if err := m.Close(); err != nil {
-					errorIf(err, "Unable to close server gracefully")
-				}
-				if err := restartProcess(); err != nil {
-					errorIf(err, "Unable to restart the server.")
-				}
-				runExitFn(nil)
-			case serviceStop:
-				if err := m.Close(); err != nil {
-					errorIf(err, "Unable to close server gracefully")
-				}
-				objAPI := newObjectLayerFn()
-				if objAPI == nil {
-					// Server not initialized yet, exit happily.
-					runExitFn(nil)
-				} else {
-					runExitFn(objAPI.Shutdown())
-				}
-			}
-		}
-	}
 }

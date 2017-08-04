@@ -1,5 +1,5 @@
 /*
- * Minio Cloud Storage, (C) 2016 Minio, Inc.
+ * Minio Cloud Storage, (C) 2016, 2017 Minio, Inc.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -17,10 +17,6 @@
 package cmd
 
 import (
-	"net"
-	"net/url"
-	"runtime"
-	"strings"
 	"sync"
 
 	humanize "github.com/dustin/go-humanize"
@@ -35,17 +31,56 @@ const (
 
 	// Buckets meta prefix.
 	bucketMetaPrefix = "buckets"
+
+	// ETag (hex encoded md5sum) of empty string.
+	emptyETag = "d41d8cd98f00b204e9800998ecf8427e"
 )
 
 // Global object layer mutex, used for safely updating object layer.
-var globalObjLayerMutex *sync.Mutex
+var globalObjLayerMutex *sync.RWMutex
 
 // Global object layer, only accessed by newObjectLayerFn().
 var globalObjectAPI ObjectLayer
 
 func init() {
 	// Initialize this once per server initialization.
-	globalObjLayerMutex = &sync.Mutex{}
+	globalObjLayerMutex = &sync.RWMutex{}
+}
+
+// Check if the disk is remote.
+func isRemoteDisk(disk StorageAPI) bool {
+	_, ok := disk.(*networkStorage)
+	return ok
+}
+
+// Checks if the object is a directory, this logic uses
+// if size == 0 and object ends with slashSeparator then
+// returns true.
+func isObjectDir(object string, size int64) bool {
+	return hasSuffix(object, slashSeparator) && size == 0
+}
+
+// Converts just bucket, object metadata into ObjectInfo datatype.
+func dirObjectInfo(bucket, object string, size int64, metadata map[string]string) ObjectInfo {
+	// This is a special case with size as '0' and object ends with
+	// a slash separator, we treat it like a valid operation and
+	// return success.
+	etag := metadata["etag"]
+	delete(metadata, "etag")
+	if etag == "" {
+		etag = emptyETag
+	}
+
+	return ObjectInfo{
+		Bucket:      bucket,
+		Name:        object,
+		ModTime:     UTCNow(),
+		ContentType: "application/octet-stream",
+		IsDir:       true,
+		Size:        size,
+		ETag:        etag,
+		UserDefined: metadata,
+	}
 }
 
 // House keeping code for FS/XL and distributed Minio setup.
@@ -60,8 +95,8 @@ func houseKeeping(storageDisks []StorageAPI) error {
 		if disk == nil {
 			continue
 		}
-		if _, ok := disk.(*networkStorage); ok {
-			// Skip remote disks.
+		// Skip remote disks.
+		if isRemoteDisk(disk) {
 			continue
 		}
 		wg.Add(1)
@@ -94,93 +129,13 @@ func houseKeeping(storageDisks []StorageAPI) error {
 	return nil
 }
 
-// Check if a network path is local to this node.
-func isLocalStorage(ep *url.URL) bool {
-	if ep.Host == "" {
-		return true
-	}
-	if globalMinioHost != "" && globalMinioPort != "" {
-		// if --address host:port was specified for distXL we short
-		// circuit only the endPoint that matches host:port
-		if net.JoinHostPort(globalMinioHost, globalMinioPort) == ep.Host {
-			return true
-		}
-		return false
-	}
-	// Split host to extract host information.
-	host, _, err := net.SplitHostPort(ep.Host)
-	if err != nil {
-		errorIf(err, "Cannot split host port")
-		return false
-	}
-	// Resolve host to address to check if the IP is loopback.
-	// If address resolution fails, assume it's a non-local host.
-	addrs, err := net.LookupHost(host)
-	if err != nil {
-		errorIf(err, "Failed to lookup host")
-		return false
-	}
-	for _, addr := range addrs {
-		if ip := net.ParseIP(addr); ip.IsLoopback() {
-			return true
-		}
-	}
-	iaddrs, err := net.InterfaceAddrs()
-	if err != nil {
-		errorIf(err, "Unable to list interface addresses")
-		return false
-	}
-	for _, addr := range addrs {
-		for _, iaddr := range iaddrs {
-			ip, _, err := net.ParseCIDR(iaddr.String())
-			if err != nil {
-				errorIf(err, "Unable to parse CIDR")
-				return false
-			}
-			if ip.String() == addr {
-				return true
-			}
-
-		}
-	}
-	return false
-}
-
-// Fetch the path component from *url.URL*.
-func getPath(ep *url.URL) string {
-	if ep == nil {
-		return ""
-	}
-	var diskPath string
-	// For windows ep.Path is usually empty
-	if runtime.GOOS == "windows" {
-		switch ep.Scheme {
-		case "":
-			// Eg. "minio server .\export"
-			diskPath = ep.Path
-		case "http", "https":
-			// For full URLs windows drive is part of URL path.
-			// Eg: http://ip:port/C:\mydrive
-			// For windows trim off the preceding "/".
-			diskPath = ep.Path[1:]
-		default:
-			// For the rest url splits drive letter into
-			// Scheme contruct the disk path back.
-			diskPath = ep.Scheme + ":" + ep.Opaque
-		}
-	} else {
-		// For other operating systems ep.Path is non empty.
-		diskPath = ep.Path
-	}
-	return diskPath
-}
-
 // Depending on the disk type network or local, initialize storage API.
-func newStorageAPI(ep *url.URL) (storage StorageAPI, err error) {
-	if isLocalStorage(ep) {
-		return newPosix(getPath(ep))
+func newStorageAPI(endpoint Endpoint) (storage StorageAPI, err error) {
+	if endpoint.IsLocal {
+		return newPosix(endpoint.Path)
 	}
-	return newStorageRPC(ep)
+
+	return newStorageRPC(endpoint), nil
 }
 
 var initMetaVolIgnoredErrs = append(baseIgnoredErrs, errVolumeExists)
@@ -251,7 +206,7 @@ func cleanupDir(storage StorageAPI, volume, dirPath string) error {
 	var delFunc func(string) error
 	// Function to delete entries recursively.
 	delFunc = func(entryPath string) error {
-		if !strings.HasSuffix(entryPath, slashSeparator) {
+		if !hasSuffix(entryPath, slashSeparator) {
 			// Delete the file entry.
 			return traceError(storage.DeleteFile(volume, entryPath))
 		}

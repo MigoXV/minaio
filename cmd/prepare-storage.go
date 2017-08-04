@@ -18,7 +18,7 @@ package cmd
 
 import (
 	"errors"
-	"net/url"
+	"fmt"
 	"time"
 
 	"github.com/minio/mc/pkg/console"
@@ -70,7 +70,8 @@ import (
 type InitActions int
 
 const (
-	// FormatDisks - see above table for disk states where it is applicable.
+	// FormatDisks - see above table for disk states where it
+	// is applicable.
 	FormatDisks InitActions = iota
 
 	// WaitForHeal - Wait for disks to heal.
@@ -82,10 +83,12 @@ const (
 	// WaitForAll - Wait for all disks to be online.
 	WaitForAll
 
-	// WaitForFormatting - Wait for formatting to be triggered from the '1st' server in the cluster.
+	// WaitForFormatting - Wait for formatting to be triggered
+	// from the '1st' server in the cluster.
 	WaitForFormatting
 
-	// WaitForConfig - Wait for all servers to have the same config including (credentials, version and time).
+	// WaitForConfig - Wait for all servers to have the same config
+	// including (credentials, version and time).
 	WaitForConfig
 
 	// InitObjectLayer - Initialize object layer.
@@ -96,8 +99,8 @@ const (
 	Abort
 )
 
-// Quick error to actions converts looking for specific errors which need to
-// be returned quickly and server should wait instead.
+// Quick error to actions converts looking for specific errors
+// which need to be returned quickly and server should wait instead.
 func quickErrToActions(errMap map[error]int) InitActions {
 	var action InitActions
 	switch {
@@ -116,6 +119,24 @@ func quickErrToActions(errMap map[error]int) InitActions {
 // Preparatory initialization stage for XL validates known errors.
 // Converts them into specific actions. These actions have special purpose
 // which caller decides on what needs to be done.
+
+// Logic used in this function is as shown below.
+//
+// ---- Possible states and handled conditions -----
+//
+// - Formatted setup
+//   - InitObjectLayer when `disksFormatted >= readQuorum`
+//   - Wait for quorum when `disksFormatted < readQuorum && disksFormatted + disksOffline >= readQuorum`
+//     (we don't know yet if there are unformatted disks)
+//   - Wait for heal when `disksFormatted >= readQuorum && disksUnformatted > 0`
+//     (here we know there is at least one unformatted disk which requires healing)
+//
+// - Unformatted setup
+//   - Format/Wait for format when `disksUnformatted == diskCount`
+//
+// - Wait for all when `disksUnformatted + disksOffline == disksCount`
+//
+// Under all other conditions should lead to server initialization aborted.
 func prepForInitXL(firstDisk bool, sErrs []error, diskCount int) InitActions {
 	// Count errors by error value.
 	errMap := make(map[error]int)
@@ -129,20 +150,14 @@ func prepForInitXL(firstDisk bool, sErrs []error, diskCount int) InitActions {
 	}
 
 	quorum := diskCount/2 + 1
+	readQuorum := diskCount / 2
 	disksOffline := errMap[errDiskNotFound]
 	disksFormatted := errMap[nil]
 	disksUnformatted := errMap[errUnformattedDisk]
-	disksCorrupted := errMap[errCorruptedFormat]
 
 	// No Quorum lots of offline disks, wait for quorum.
-	if disksOffline >= quorum {
+	if disksOffline > readQuorum {
 		return WaitForQuorum
-	}
-
-	// There is quorum or more corrupted disks, there is not enough good
-	// disks to reconstruct format.json.
-	if disksCorrupted >= quorum {
-		return Abort
 	}
 
 	// All disks are unformatted, proceed to formatting disks.
@@ -160,19 +175,23 @@ func prepForInitXL(firstDisk bool, sErrs []error, diskCount int) InitActions {
 		if disksUnformatted+disksFormatted+disksOffline == diskCount {
 			return WaitForAll
 		}
+
 		// Some disks possibly corrupted and too many unformatted disks.
 		return Abort
 	}
 
 	// Already formatted and in quorum, proceed to initialization of object layer.
-	if disksFormatted >= quorum {
+	if disksFormatted >= readQuorum {
 		if disksFormatted+disksOffline == diskCount {
 			return InitObjectLayer
 		}
+
 		// Some of the formatted disks are possibly corrupted or unformatted, heal them.
 		return WaitForHeal
-	} // Exhausted all our checks, un-handled errors perhaps we Abort.
-	return WaitForQuorum
+	}
+
+	// Exhausted all our checks, un-handled errors perhaps we Abort.
+	return Abort
 }
 
 // Prints retry message upon a specific retry count.
@@ -180,14 +199,17 @@ func printRetryMsg(sErrs []error, storageDisks []StorageAPI) {
 	for i, sErr := range sErrs {
 		switch sErr {
 		case errDiskNotFound, errFaultyDisk, errFaultyRemoteDisk:
-			console.Printf("Disk %s is still unreachable, with error %s\n", storageDisks[i], sErr)
+			errorIf(sErr, "Disk %s is still unreachable", storageDisks[i])
 		}
 	}
 }
 
+// Maximum retry attempts.
+const maxRetryAttempts = 5
+
 // Implements a jitter backoff loop for formatting all disks during
 // initialization of the server.
-func retryFormattingDisks(firstDisk bool, endpoints []*url.URL, storageDisks []StorageAPI) error {
+func retryFormattingXLDisks(firstDisk bool, endpoints EndpointList, storageDisks []StorageAPI) error {
 	if len(endpoints) == 0 {
 		return errInvalidArgument
 	}
@@ -195,10 +217,11 @@ func retryFormattingDisks(firstDisk bool, endpoints []*url.URL, storageDisks []S
 		return errInvalidArgument
 	}
 
-	// Create a done channel to control 'ListObjects' go routine.
-	doneCh := make(chan struct{}, 1)
+	// Done channel is used to close any lingering retry routine, as soon
+	// as this function returns.
+	doneCh := make(chan struct{})
 
-	// Indicate to our routine to exit cleanly upon return.
+	// Indicate to our retry routine to exit cleanly, upon this function return.
 	defer close(doneCh)
 
 	// prepare getElapsedTime() to calculate elapsed time since we started trying formatting disks.
@@ -209,39 +232,42 @@ func retryFormattingDisks(firstDisk bool, endpoints []*url.URL, storageDisks []S
 	}
 
 	// Wait on the jitter retry loop.
-	retryTimerCh := newRetryTimer(time.Second, time.Second*30, MaxJitter, doneCh)
+	retryTimerCh := newRetryTimerSimple(doneCh)
 	for {
 		select {
 		case retryCount := <-retryTimerCh:
 			// Attempt to load all `format.json` from all disks.
 			formatConfigs, sErrs := loadAllFormats(storageDisks)
-			if retryCount > 5 {
-				// After 5 retry attempts we start printing actual errors
-				// for disks not being available.
+			if retryCount > maxRetryAttempts {
+				// After max retry attempts we start printing
+				// actual errors for disks not being available.
 				printRetryMsg(sErrs, storageDisks)
 			}
-			if len(formatConfigs) == 1 {
-				err := genericFormatCheckFS(formatConfigs[0], sErrs[0])
-				if err != nil {
-					// For an new directory or existing data.
-					if err == errUnformattedDisk || err == errCorruptedFormat {
-						return initFormatFS(storageDisks[0])
-					}
-					return err
-				}
-				return nil
-			} // Check if this is a XL or distributed XL, anything > 1 is considered XL backend.
+
 			// Pre-emptively check if one of the formatted disks
 			// is invalid. This function returns success for the
 			// most part unless one of the formats is not consistent
-			// with expected XL format. For example if a user is trying
-			// to pool FS backend.
-			if err := checkFormatXLValues(formatConfigs); err != nil {
+			// with expected XL format. For example if a user is
+			// trying to pool FS backend into an XL set.
+			if index, err := checkFormatXLValues(formatConfigs); err != nil {
+				// We will perhaps print and retry for the first 5 attempts
+				// because in XL initialization first server is the one which
+				// initializes the erasure set. This check ensures that the
+				// rest of the other servers do get a chance to see that the
+				// first server has a wrong format and exit gracefully.
+				// refer - https://github.com/minio/minio/issues/4140
+				if retryCount > maxRetryAttempts {
+					errorIf(err, "%s : Detected disk in unexpected format",
+						storageDisks[index])
+					continue
+				}
 				return err
 			}
+
+			// Check if this is a XL or distributed XL, anything > 1 is considered XL backend.
 			switch prepForInitXL(firstDisk, sErrs, len(storageDisks)) {
 			case Abort:
-				return errCorruptedFormat
+				return fmt.Errorf("%s", combineDiskErrs(storageDisks, sErrs))
 			case FormatDisks:
 				console.Eraseline()
 				printFormatMsg(endpoints, storageDisks, printOnceFn())
@@ -281,16 +307,13 @@ func retryFormattingDisks(firstDisk bool, endpoints []*url.URL, storageDisks []S
 }
 
 // Initialize storage disks based on input arguments.
-func initStorageDisks(endpoints []*url.URL) ([]StorageAPI, error) {
+func initStorageDisks(endpoints EndpointList) ([]StorageAPI, error) {
 	// Bootstrap disks.
 	storageDisks := make([]StorageAPI, len(endpoints))
-	for index, ep := range endpoints {
-		if ep == nil {
-			return nil, errInvalidArgument
-		}
+	for index, endpoint := range endpoints {
 		// Intentionally ignore disk not found errors. XL is designed
 		// to handle these errors internally.
-		storage, err := newStorageAPI(ep)
+		storage, err := newStorageAPI(endpoint)
 		if err != nil && err != errDiskNotFound {
 			return nil, err
 		}
@@ -299,28 +322,48 @@ func initStorageDisks(endpoints []*url.URL) ([]StorageAPI, error) {
 	return storageDisks, nil
 }
 
-// Format disks before initialization object layer.
-func waitForFormatDisks(firstDisk bool, endpoints []*url.URL, storageDisks []StorageAPI) (formattedDisks []StorageAPI, err error) {
+// Format disks before initialization of object layer.
+func waitForFormatXLDisks(firstDisk bool, endpoints EndpointList, storageDisks []StorageAPI) (formattedDisks []StorageAPI, err error) {
 	if len(endpoints) == 0 {
-		return nil, errInvalidArgument
-	}
-	firstEndpoint := endpoints[0]
-	if firstEndpoint == nil {
 		return nil, errInvalidArgument
 	}
 	if storageDisks == nil {
 		return nil, errInvalidArgument
 	}
+
+	// Retryable disks before formatting, we need to have a larger
+	// retry window so that we wait enough amount of time before
+	// the disks come online.
+	retryDisks := make([]StorageAPI, len(storageDisks))
+	for i, storage := range storageDisks {
+		retryDisks[i] = &retryStorage{
+			remoteStorage:    storage,
+			maxRetryAttempts: globalStorageInitRetryThreshold,
+			retryUnit:        time.Second,
+			retryCap:         time.Second * 30, // 30 seconds.
+		}
+	}
+
 	// Start retry loop retrying until disks are formatted properly, until we have reached
 	// a conditional quorum of formatted disks.
-	err = retryFormattingDisks(firstDisk, endpoints, storageDisks)
+	err = retryFormattingXLDisks(firstDisk, endpoints, retryDisks)
 	if err != nil {
 		return nil, err
 	}
+
 	// Initialize the disk into a formatted disks wrapper.
 	formattedDisks = make([]StorageAPI, len(storageDisks))
 	for i, storage := range storageDisks {
-		formattedDisks[i] = &retryStorage{storage}
+		// After formatting is done we need a smaller time
+		// window and lower retry value before formatting.
+		formattedDisks[i] = &retryStorage{
+			remoteStorage:    storage,
+			maxRetryAttempts: globalStorageRetryThreshold,
+			retryUnit:        time.Millisecond,
+			retryCap:         time.Millisecond * 5, // 5 milliseconds.
+		}
 	}
+
+	// Success.
 	return formattedDisks, nil
 }

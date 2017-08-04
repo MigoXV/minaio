@@ -1,5 +1,5 @@
 /*
- * Minio Cloud Storage, (C) 2016 Minio, Inc.
+ * Minio Cloud Storage, (C) 2016, 2017 Minio, Inc.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -17,7 +17,6 @@
 package cmd
 
 import (
-	"runtime"
 	"sync"
 	"testing"
 )
@@ -95,56 +94,6 @@ func TestHouseKeeping(t *testing.T) {
 		if actualErr != test.expectedErr {
 			t.Errorf("Test %d - actual error is %#v, expected error was %#v",
 				i+1, actualErr, test.expectedErr)
-		}
-	}
-}
-
-// Test getPath() - the path that needs to be passed to newPosix()
-func TestGetPath(t *testing.T) {
-	globalMinioHost = ""
-	var testCases []struct {
-		epStr string
-		path  string
-	}
-	if runtime.GOOS == "windows" {
-		testCases = []struct {
-			epStr string
-			path  string
-		}{
-			{"\\export", "\\export"},
-			{"D:\\export", "d:\\export"},
-			{"D:\\", "d:\\"},
-			{"D:", "d:"},
-			{"\\", "\\"},
-			{"http://localhost/d:/export", "d:/export"},
-			{"https://localhost/d:/export", "d:/export"},
-		}
-	} else {
-		testCases = []struct {
-			epStr string
-			path  string
-		}{
-			{"/export", "/export"},
-			{"http://localhost/export", "/export"},
-			{"https://localhost/export", "/export"},
-		}
-	}
-	testCasesCommon := []struct {
-		epStr string
-		path  string
-	}{
-		{"export", "export"},
-	}
-	testCases = append(testCases, testCasesCommon...)
-	for i, test := range testCases {
-		eps, err := parseStorageEndpoints([]string{test.epStr})
-		if err != nil {
-			t.Errorf("Test %d: %s - %s", i+1, test.epStr, err)
-			continue
-		}
-		path := getPath(eps[0])
-		if path != test.path {
-			t.Errorf("Test %d: For endpoing %s, getPath() failed, got: %s, expected: %s,", i+1, test.epStr, path, test.path)
 		}
 	}
 }

@@ -18,6 +18,7 @@ package cmd
 
 import (
 	"io/ioutil"
+	"net"
 
 	"github.com/Sirupsen/logrus"
 	"github.com/streadway/amqp"
@@ -31,12 +32,23 @@ type amqpNotify struct {
 	Exchange     string `json:"exchange"`
 	RoutingKey   string `json:"routingKey"`
 	ExchangeType string `json:"exchangeType"`
+	DeliveryMode uint8  `json:"deliveryMode"`
 	Mandatory    bool   `json:"mandatory"`
 	Immediate    bool   `json:"immediate"`
 	Durable      bool   `json:"durable"`
 	Internal     bool   `json:"internal"`
 	NoWait       bool   `json:"noWait"`
 	AutoDeleted  bool   `json:"autoDeleted"`
+}
+
+func (a *amqpNotify) Validate() error {
+	if !a.Enable {
+		return nil
+	}
+	if _, err := checkURL(a.URL); err != nil {
+		return err
+	}
+	return nil
 }
 
 type amqpConn struct {
@@ -47,19 +59,19 @@ type amqpConn struct {
 // dialAMQP - dials and returns an amqpConnection instance,
 // for sending notifications. Returns error if amqp logger
 // is not enabled.
-func dialAMQP(amqpL amqpNotify) (amqpConn, error) {
+func dialAMQP(amqpL amqpNotify) (ac amqpConn, e error) {
 	if !amqpL.Enable {
-		return amqpConn{}, errNotifyNotEnabled
+		return ac, errNotifyNotEnabled
 	}
 	conn, err := amqp.Dial(amqpL.URL)
 	if err != nil {
-		return amqpConn{}, err
+		return ac, err
 	}
 	return amqpConn{Connection: conn, params: amqpL}, nil
 }
 
 func newAMQPNotify(accountID string) (*logrus.Logger, error) {
-	amqpL := serverConfig.GetAMQPNotifyByID(accountID)
+	amqpL := serverConfig.Notify.GetAMQPByID(accountID)
 
 	// Connect to amqp server.
 	amqpC, err := dialAMQP(amqpL)
@@ -82,12 +94,19 @@ func newAMQPNotify(accountID string) (*logrus.Logger, error) {
 	return amqpLog, nil
 }
 
-// Fire is called when an event should be sent to the message broker.k
+// Fire is called when an event should be sent to the message broker.
 func (q amqpConn) Fire(entry *logrus.Entry) error {
 	ch, err := q.Connection.Channel()
 	if err != nil {
 		// Any other error other than connection closed, return.
-		if err != amqp.ErrClosed {
+		isClosedErr := false
+		if neterr, ok := err.(*net.OpError); ok &&
+			neterr.Err.Error() == "use of closed network connection" {
+			isClosedErr = true
+		} else if err == amqp.ErrClosed {
+			isClosedErr = true
+		}
+		if !isClosedErr {
 			return err
 		}
 		// Attempt to connect again.
@@ -127,8 +146,9 @@ func (q amqpConn) Fire(entry *logrus.Entry) error {
 		q.params.Mandatory,
 		q.params.Immediate,
 		amqp.Publishing{
-			ContentType: "application/json",
-			Body:        []byte(body),
+			ContentType:  "application/json",
+			DeliveryMode: q.params.DeliveryMode,
+			Body:         []byte(body),
 		})
 	if err != nil {
 		return err

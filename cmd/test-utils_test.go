@@ -1,5 +1,5 @@
 /*
- * Minio Cloud Storage, (C) 2015, 2016 Minio, Inc.
+ * Minio Cloud Storage, (C) 2015, 2016, 2017 Minio, Inc.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -56,29 +56,30 @@ import (
 
 // Tests should initNSLock only once.
 func init() {
+	// Set as non-distributed.
+	globalIsDistXL = false
+
 	// Initialize name space lock.
-	isDist := false
-	initNSLock(isDist)
+	initNSLock(globalIsDistXL)
 
 	// Disable printing console messages during tests.
 	color.Output = ioutil.Discard
 
-	// Enable caching.
-	setMaxMemory()
+	// Set system resources to maximum.
+	setMaxResources()
+
+	// Quiet logging.
+	log.logger.Hooks = nil
 }
 
 func prepareFS() (ObjectLayer, string, error) {
-	fsDirs, err := getRandomDisks(1)
+	nDisks := 1
+	fsDirs, err := getRandomDisks(nDisks)
 	if err != nil {
 		return nil, "", err
 	}
-	endpoints, err := parseStorageEndpoints(fsDirs)
+	obj, err := newFSObjectLayer(fsDirs[0])
 	if err != nil {
-		return nil, "", err
-	}
-	obj, _, err := initObjectLayer(endpoints)
-	if err != nil {
-		removeRoots(fsDirs)
 		return nil, "", err
 	}
 	return obj, fsDirs[0], nil
@@ -90,16 +91,23 @@ func prepareXL() (ObjectLayer, []string, error) {
 	if err != nil {
 		return nil, nil, err
 	}
-	endpoints, err := parseStorageEndpoints(fsDirs)
-	if err != nil {
-		return nil, nil, err
-	}
-	obj, _, err := initObjectLayer(endpoints)
+	obj, _, err := initObjectLayer(mustGetNewEndpointList(fsDirs...))
 	if err != nil {
 		removeRoots(fsDirs)
 		return nil, nil, err
 	}
 	return obj, fsDirs, nil
+}
+
+// Initialize FS objects.
+func initFSObjects(disk string, t *testing.T) (obj ObjectLayer) {
+	newTestConfig(globalMinioDefaultRegion)
+	var err error
+	obj, err = newFSObjectLayer(disk)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return obj
 }
 
 // TestErrHandler - Golang Testing.T and Testing.B, and gocheck.C satisfy this interface.
@@ -116,6 +124,7 @@ type TestErrHandler interface {
 const (
 	// FSTestStr is the string which is used as notation for Single node ObjectLayer in the unit tests.
 	FSTestStr string = "FS"
+
 	// XLTestStr is the string which is used as notation for XL ObjectLayer in the unit tests.
 	XLTestStr string = "XL"
 )
@@ -132,6 +141,9 @@ const (
 // chance the file doesn't exist yet.
 var randN uint32
 var randmu sync.Mutex
+
+// Temp files created in default Tmp dir
+var globalTestTmpDir = os.TempDir()
 
 // reseed - returns a new seed every time the function is called.
 func reseed() uint32 {
@@ -164,25 +176,27 @@ func isSameType(obj1, obj2 interface{}) bool {
 //   defer s.Stop()
 type TestServer struct {
 	Root      string
-	Disks     []*url.URL
+	Disks     EndpointList
 	AccessKey string
 	SecretKey string
 	Server    *httptest.Server
 	Obj       ObjectLayer
-	SrvCmdCfg serverCmdConfig
+	endpoints EndpointList
 }
 
+// UnstartedTestServer - Configures a temp FS/XL backend,
+// initializes the endpoints and configures the test server.
+// The server should be started using the Start() method.
 func UnstartedTestServer(t TestErrHandler, instanceType string) TestServer {
 	// create an instance of TestServer.
 	testServer := TestServer{}
-	// create temporary backend for the test server.
-	nDisks := 16
-	disks, err := getRandomDisks(nDisks)
+	// return FS/XL object layer and temp backend.
+	objLayer, disks, err := prepareTestBackend(instanceType)
 	if err != nil {
-		t.Fatal("Failed to create disks for the backend")
+		t.Fatal(err)
 	}
-
-	root, err := newTestConfig("us-east-1")
+	// set the server configuration.
+	root, err := newTestConfig(globalMinioDefaultRegion)
 	if err != nil {
 		t.Fatalf("%s", err)
 	}
@@ -191,26 +205,13 @@ func UnstartedTestServer(t TestErrHandler, instanceType string) TestServer {
 	// Get credential.
 	credentials := serverConfig.GetCredential()
 
+	testServer.Obj = objLayer
+	testServer.Disks = mustGetNewEndpointList(disks...)
 	testServer.Root = root
-	testServer.Disks, err = parseStorageEndpoints(disks)
-	if err != nil {
-		t.Fatalf("Unexpected error %s", err)
-	}
-	testServer.AccessKey = credentials.AccessKeyID
-	testServer.SecretKey = credentials.SecretAccessKey
+	testServer.AccessKey = credentials.AccessKey
+	testServer.SecretKey = credentials.SecretKey
 
-	objLayer, storageDisks, err := initObjectLayer(testServer.Disks)
-	if err != nil {
-		t.Fatalf("Failed obtaining Temp Backend: <ERROR> %s", err)
-	}
-
-	srvCmdCfg := serverCmdConfig{
-		endpoints:    testServer.Disks,
-		storageDisks: storageDisks,
-	}
-	httpHandler, err := configureServerHandler(
-		srvCmdCfg,
-	)
+	httpHandler, err := configureServerHandler(testServer.Disks)
 	if err != nil {
 		t.Fatalf("Failed to configure one of the RPC services <ERROR> %s", err)
 	}
@@ -218,29 +219,18 @@ func UnstartedTestServer(t TestErrHandler, instanceType string) TestServer {
 	// Run TestServer.
 	testServer.Server = httptest.NewUnstartedServer(httpHandler)
 
-	srvCmdCfg.serverAddr = testServer.Server.Listener.Addr().String()
-
-	testServer.Obj = objLayer
 	globalObjLayerMutex.Lock()
 	globalObjectAPI = objLayer
 	globalObjLayerMutex.Unlock()
 
 	// initialize peer rpc
-	host, port, err := net.SplitHostPort(srvCmdCfg.serverAddr)
-	if err != nil {
-		t.Fatal("Early setup error:", err)
-	}
+	host, port := mustSplitHostPort(testServer.Server.Listener.Addr().String())
 	globalMinioHost = host
 	globalMinioPort = port
-	globalMinioAddr = getLocalAddress(srvCmdCfg)
-	endpoints, err := parseStorageEndpoints(disks)
-	if err != nil {
-		t.Fatal("Early setup error:", err)
-	}
-	initGlobalS3Peers(endpoints)
+	globalMinioAddr = getEndpointsLocalAddr(testServer.Disks)
+	initGlobalS3Peers(testServer.Disks)
 
 	return testServer
-
 }
 
 // testServerCertPEM and testServerKeyPEM are generated by
@@ -326,14 +316,14 @@ func StartTestServer(t TestErrHandler, instanceType string) TestServer {
 
 // Initializes storage RPC endpoints.
 // The object Layer will be a temp back used for testing purpose.
-func initTestStorageRPCEndPoint(srvCmdConfig serverCmdConfig) http.Handler {
+func initTestStorageRPCEndPoint(endpoints EndpointList) http.Handler {
 	// Initialize router.
-	muxRouter := router.NewRouter()
-	registerStorageRPCRouters(muxRouter, srvCmdConfig)
+	muxRouter := router.NewRouter().SkipClean(true)
+	registerStorageRPCRouters(muxRouter, endpoints)
 	return muxRouter
 }
 
-// StartTestStorageRPCServer - Creates a temp XL/FS backend and initializes storage RPC end points,
+// StartTestStorageRPCServer - Creates a temp XL backend and initializes storage RPC end points,
 // then starts a test server with those storage RPC end points registered.
 func StartTestStorageRPCServer(t TestErrHandler, instanceType string, diskN int) TestServer {
 	// create temporary backend for the test server.
@@ -341,12 +331,8 @@ func StartTestStorageRPCServer(t TestErrHandler, instanceType string, diskN int)
 	if err != nil {
 		t.Fatal("Failed to create disks for the backend")
 	}
-	endpoints, err := parseStorageEndpoints(disks)
-	if err != nil {
-		t.Fatalf("%s", err)
-	}
 
-	root, err := newTestConfig("us-east-1")
+	root, err := newTestConfig(globalMinioDefaultRegion)
 	if err != nil {
 		t.Fatalf("%s", err)
 	}
@@ -356,15 +342,14 @@ func StartTestStorageRPCServer(t TestErrHandler, instanceType string, diskN int)
 	// Get credential.
 	credentials := serverConfig.GetCredential()
 
+	endpoints := mustGetNewEndpointList(disks...)
 	testRPCServer.Root = root
 	testRPCServer.Disks = endpoints
-	testRPCServer.AccessKey = credentials.AccessKeyID
-	testRPCServer.SecretKey = credentials.SecretAccessKey
+	testRPCServer.AccessKey = credentials.AccessKey
+	testRPCServer.SecretKey = credentials.SecretKey
 
 	// Run TestServer.
-	testRPCServer.Server = httptest.NewServer(initTestStorageRPCEndPoint(serverCmdConfig{
-		endpoints: endpoints,
-	}))
+	testRPCServer.Server = httptest.NewServer(initTestStorageRPCEndPoint(endpoints))
 	return testRPCServer
 }
 
@@ -376,12 +361,8 @@ func StartTestPeersRPCServer(t TestErrHandler, instanceType string) TestServer {
 	if err != nil {
 		t.Fatal("Failed to create disks for the backend")
 	}
-	endpoints, err := parseStorageEndpoints(disks)
-	if err != nil {
-		t.Fatalf("%s", err)
-	}
 
-	root, err := newTestConfig("us-east-1")
+	root, err := newTestConfig(globalMinioDefaultRegion)
 	if err != nil {
 		t.Fatalf("%s", err)
 	}
@@ -391,13 +372,14 @@ func StartTestPeersRPCServer(t TestErrHandler, instanceType string) TestServer {
 	// Get credential.
 	credentials := serverConfig.GetCredential()
 
+	endpoints := mustGetNewEndpointList(disks...)
 	testRPCServer.Root = root
 	testRPCServer.Disks = endpoints
-	testRPCServer.AccessKey = credentials.AccessKeyID
-	testRPCServer.SecretKey = credentials.SecretAccessKey
+	testRPCServer.AccessKey = credentials.AccessKey
+	testRPCServer.SecretKey = credentials.SecretKey
 
 	// create temporary backend for the test server.
-	objLayer, storageDisks, err := initObjectLayer(endpoints)
+	objLayer, _, err := initObjectLayer(endpoints)
 	if err != nil {
 		t.Fatalf("Failed obtaining Temp Backend: <ERROR> %s", err)
 	}
@@ -407,14 +389,9 @@ func StartTestPeersRPCServer(t TestErrHandler, instanceType string) TestServer {
 	testRPCServer.Obj = objLayer
 	globalObjLayerMutex.Unlock()
 
-	srvCfg := serverCmdConfig{
-		endpoints:    endpoints,
-		storageDisks: storageDisks,
-	}
-
-	mux := router.NewRouter()
+	mux := router.NewRouter().SkipClean(true)
 	// need storage layer for bucket config storage.
-	registerStorageRPCRouters(mux, srvCfg)
+	registerStorageRPCRouters(mux, endpoints)
 	// need API layer to send requests, etc.
 	registerAPIRouter(mux)
 	// module being tested is Peer RPCs router.
@@ -423,13 +400,84 @@ func StartTestPeersRPCServer(t TestErrHandler, instanceType string) TestServer {
 	// Run TestServer.
 	testRPCServer.Server = httptest.NewServer(mux)
 
-	// Set as non-distributed.
-	globalIsDistXL = false
-
 	// initialize remainder of serverCmdConfig
-	testRPCServer.SrvCmdCfg = srvCfg
+	testRPCServer.endpoints = endpoints
 
 	return testRPCServer
+}
+
+// Sets the global config path to empty string.
+func resetGlobalConfigPath() {
+	setConfigDir("")
+}
+
+// sets globalObjectAPI to `nil`.
+func resetGlobalObjectAPI() {
+	globalObjLayerMutex.Lock()
+	globalObjectAPI = nil
+	globalObjLayerMutex.Unlock()
+}
+
+// reset the value of the Global server config.
+// set it to `nil`.
+func resetGlobalConfig() {
+	// hold the mutex lock before a new config is assigned.
+	serverConfigMu.Lock()
+	// Save the loaded config globally.
+	serverConfig = nil
+	serverConfigMu.Unlock()
+}
+
+// reset global NSLock.
+func resetGlobalNSLock() {
+	if globalNSMutex != nil {
+		globalNSMutex = nil
+	}
+}
+
+// reset global event notifier.
+func resetGlobalEventNotifier() {
+	globalEventNotifier = nil
+}
+
+// reset Global event notifier.
+func resetGlobalEventnotify() {
+	globalEventNotifier = nil
+}
+
+func resetGlobalEndpoints() {
+	globalEndpoints = EndpointList{}
+}
+
+func resetGlobalIsXL() {
+	globalIsXL = false
+}
+
+func resetGlobalIsEnvs() {
+	globalIsEnvCreds = false
+	globalIsEnvBrowser = false
+	globalIsEnvRegion = false
+}
+
+// Resets all the globals used modified in tests.
+// Resetting ensures that the changes made to globals by one test doesn't affect others.
+func resetTestGlobals() {
+	// set globalObjectAPI to `nil`.
+	resetGlobalObjectAPI()
+	// Reset config path set.
+	resetGlobalConfigPath()
+	// Reset Global server config.
+	resetGlobalConfig()
+	// Reset global NSLock.
+	resetGlobalNSLock()
+	// Reset global event notifier.
+	resetGlobalEventnotify()
+	// Reset global endpoints.
+	resetGlobalEndpoints()
+	// Reset global isXL flag.
+	resetGlobalIsXL()
+	// Reset global isEnvCreds flag.
+	resetGlobalIsEnvs()
 }
 
 // Configure the server for the test run.
@@ -441,10 +489,10 @@ func newTestConfig(bucketLocation string) (rootPath string, err error) {
 	}
 
 	// Do this only once here.
-	setGlobalConfigPath(rootPath)
+	setConfigDir(rootPath)
 
 	// Initialize server config.
-	if _, err = initConfig(); err != nil {
+	if err = newConfig(); err != nil {
 		return "", err
 	}
 
@@ -620,7 +668,7 @@ func signStreamingRequest(req *http.Request, accessKey, secretKey string, currTi
 	// Get scope.
 	scope := strings.Join([]string{
 		currTime.Format(yyyymmdd),
-		"us-east-1",
+		globalMinioDefaultRegion,
 		"s3",
 		"aws4_request",
 	}, "/")
@@ -630,7 +678,7 @@ func signStreamingRequest(req *http.Request, accessKey, secretKey string, currTi
 	stringToSign = stringToSign + getSHA256Hash([]byte(canonicalRequest))
 
 	date := sumHMAC([]byte("AWS4"+secretKey), []byte(currTime.Format(yyyymmdd)))
-	region := sumHMAC(date, []byte("us-east-1"))
+	region := sumHMAC(date, []byte(globalMinioDefaultRegion))
 	service := sumHMAC(region, []byte("s3"))
 	signingKey := sumHMAC(service, []byte("aws4_request"))
 
@@ -738,7 +786,7 @@ func newTestStreamingSignedBadChunkDateRequest(method, urlStr string, contentLen
 		return nil, err
 	}
 
-	currTime := time.Now().UTC()
+	currTime := UTCNow()
 	signature, err := signStreamingRequest(req, accessKey, secretKey, currTime)
 	if err != nil {
 		return nil, err
@@ -750,14 +798,16 @@ func newTestStreamingSignedBadChunkDateRequest(method, urlStr string, contentLen
 	return req, err
 }
 
-// Returns new HTTP request object signed with streaming signature v4.
-func newTestStreamingSignedRequest(method, urlStr string, contentLength, chunkSize int64, body io.ReadSeeker, accessKey, secretKey string) (*http.Request, error) {
+func newTestStreamingSignedCustomEncodingRequest(method, urlStr string, contentLength, chunkSize int64, body io.ReadSeeker, accessKey, secretKey, contentEncoding string) (*http.Request, error) {
 	req, err := newTestStreamingRequest(method, urlStr, contentLength, chunkSize, body)
 	if err != nil {
 		return nil, err
 	}
 
-	currTime := time.Now().UTC()
+	// Set custom encoding.
+	req.Header.Set("content-encoding", contentEncoding)
+
+	currTime := UTCNow()
 	signature, err := signStreamingRequest(req, accessKey, secretKey, currTime)
 	if err != nil {
 		return nil, err
@@ -767,37 +817,21 @@ func newTestStreamingSignedRequest(method, urlStr string, contentLength, chunkSi
 	return req, err
 }
 
-// Replaces any occurring '/' in string, into its encoded
-// representation.
-func percentEncodeSlash(s string) string {
-	return strings.Replace(s, "/", "%2F", -1)
-}
+// Returns new HTTP request object signed with streaming signature v4.
+func newTestStreamingSignedRequest(method, urlStr string, contentLength, chunkSize int64, body io.ReadSeeker, accessKey, secretKey string) (*http.Request, error) {
+	req, err := newTestStreamingRequest(method, urlStr, contentLength, chunkSize, body)
+	if err != nil {
+		return nil, err
+	}
 
-// queryEncode - encodes query values in their URL encoded form. In
-// addition to the percent encoding performed by getURLEncodedName()
-// used here, it also percent encodes '/' (forward slash)
-func queryEncode(v url.Values) string {
-	if v == nil {
-		return ""
+	currTime := UTCNow()
+	signature, err := signStreamingRequest(req, accessKey, secretKey, currTime)
+	if err != nil {
+		return nil, err
 	}
-	var buf bytes.Buffer
-	keys := make([]string, 0, len(v))
-	for k := range v {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-	for _, k := range keys {
-		vs := v[k]
-		prefix := percentEncodeSlash(getURLEncodedName(k)) + "="
-		for _, v := range vs {
-			if buf.Len() > 0 {
-				buf.WriteByte('&')
-			}
-			buf.WriteString(prefix)
-			buf.WriteString(percentEncodeSlash(getURLEncodedName(v)))
-		}
-	}
-	return buf.String()
+
+	req, err = assembleStreamingChunks(req, body, chunkSize, secretKey, signature, currTime)
+	return req, err
 }
 
 // preSignV4 presign the request, in accordance with
@@ -809,8 +843,9 @@ func preSignV4(req *http.Request, accessKeyID, secretAccessKey string, expires i
 	}
 
 	region := serverConfig.GetRegion()
-	date := time.Now().UTC()
-	credential := fmt.Sprintf("%s/%s", accessKeyID, getScope(date, region))
+	date := UTCNow()
+	scope := getScope(date, region)
+	credential := fmt.Sprintf("%s/%s", accessKeyID, scope)
 
 	// Set URL query.
 	query := req.URL.Query()
@@ -821,19 +856,20 @@ func preSignV4(req *http.Request, accessKeyID, secretAccessKey string, expires i
 	query.Set("X-Amz-Credential", credential)
 	query.Set("X-Amz-Content-Sha256", unsignedPayload)
 
-	// Headers are empty, since "host" is the only header required to be signed for Presigned URLs.
-	var extractedSignedHeaders http.Header
+	// "host" is the only header required to be signed for Presigned URLs.
+	extractedSignedHeaders := make(http.Header)
+	extractedSignedHeaders.Set("host", req.Host)
 
 	queryStr := strings.Replace(query.Encode(), "+", "%20", -1)
-	canonicalRequest := getCanonicalRequest(extractedSignedHeaders, unsignedPayload, queryStr, req.URL.Path, req.Method, req.Host)
-	stringToSign := getStringToSign(canonicalRequest, date, region)
+	canonicalRequest := getCanonicalRequest(extractedSignedHeaders, unsignedPayload, queryStr, req.URL.Path, req.Method)
+	stringToSign := getStringToSign(canonicalRequest, date, scope)
 	signingKey := getSigningKey(secretAccessKey, date, region)
 	signature := getSignature(signingKey, stringToSign)
 
 	req.URL.RawQuery = query.Encode()
 
 	// Add signature header to RawQuery.
-	req.URL.RawQuery += "&X-Amz-Signature=" + signature
+	req.URL.RawQuery += "&X-Amz-Signature=" + url.QueryEscape(signature)
 
 	// Construct the final presigned URL.
 	return nil
@@ -847,7 +883,7 @@ func preSignV2(req *http.Request, accessKeyID, secretAccessKey string, expires i
 		return errors.New("Presign cannot be generated without access and secret keys")
 	}
 
-	d := time.Now().UTC()
+	d := UTCNow()
 	// Find epoch expires when the request will expire.
 	epochExpires := d.Unix() + expires
 
@@ -884,10 +920,10 @@ func preSignV2(req *http.Request, accessKeyID, secretAccessKey string, expires i
 	query.Set("Expires", strconv.FormatInt(epochExpires, 10))
 
 	// Encode query and save.
-	req.URL.RawQuery = queryEncode(query)
+	req.URL.RawQuery = query.Encode()
 
 	// Save signature finally.
-	req.URL.RawQuery += "&Signature=" + getURLEncodedName(signature)
+	req.URL.RawQuery += "&Signature=" + url.QueryEscape(signature)
 
 	// Success.
 	return nil
@@ -896,7 +932,7 @@ func preSignV2(req *http.Request, accessKeyID, secretAccessKey string, expires i
 // Sign given request using Signature V2.
 func signRequestV2(req *http.Request, accessKey, secretKey string) error {
 	// Initial time.
-	d := time.Now().UTC()
+	d := UTCNow()
 
 	// Add date if not present.
 	if date := req.Header.Get("Date"); date == "" {
@@ -939,7 +975,7 @@ func signRequestV4(req *http.Request, accessKey, secretKey string) error {
 		return fmt.Errorf("Invalid hashed payload")
 	}
 
-	currTime := time.Now().UTC()
+	currTime := UTCNow()
 
 	// Set x-amz-date.
 	req.Header.Set("x-amz-date", currTime.Format(iso8601Format))
@@ -1041,8 +1077,8 @@ func signRequestV4(req *http.Request, accessKey, secretKey string) error {
 	return nil
 }
 
-// getCredential generate a credential string.
-func getCredential(accessKeyID, location string, t time.Time) string {
+// getCredentialString generate a credential string.
+func getCredentialString(accessKeyID, location string, t time.Time) string {
 	return accessKeyID + "/" + getScope(t, location)
 }
 
@@ -1104,6 +1140,29 @@ func newTestSignedRequest(method, urlStr string, contentLength int64, body io.Re
 		return newTestSignedRequestV2(method, urlStr, contentLength, body, accessKey, secretKey)
 	}
 	return newTestSignedRequestV4(method, urlStr, contentLength, body, accessKey, secretKey)
+}
+
+// Returns request with correct signature but with incorrect SHA256.
+func newTestSignedBadSHARequest(method, urlStr string, contentLength int64, body io.ReadSeeker, accessKey, secretKey string, signer signerType) (*http.Request, error) {
+	req, err := newTestRequest(method, urlStr, contentLength, body)
+	if err != nil {
+		return nil, err
+	}
+
+	// Anonymous request return early.
+	if accessKey == "" || secretKey == "" {
+		return req, nil
+	}
+
+	if signer == signerV2 {
+		err = signRequestV2(req, accessKey, secretKey)
+		req.Header.Del("x-amz-content-sha256")
+	} else {
+		req.Header.Set("x-amz-content-sha256", "92b165232fbd011da355eca0b033db22b934ba9af0145a437a832d27310b89f9")
+		err = signRequestV4(req, accessKey, secretKey)
+	}
+
+	return req, err
 }
 
 // Returns new HTTP request object signed with signature v2.
@@ -1218,7 +1277,7 @@ func getTestWebRPCResponse(resp *httptest.ResponseRecorder, data interface{}) er
 	return nil
 }
 
-var src = rand.NewSource(time.Now().UTC().UnixNano())
+var src = rand.NewSource(UTCNow().UnixNano())
 
 // Function to generate random string for bucket/object names.
 func randString(n int) string {
@@ -1319,7 +1378,7 @@ func makeTestTargetURL(endPoint, bucketName, objectName string, queryValues url.
 		urlStr = urlStr + getURLEncodedName(objectName)
 	}
 	if len(queryValues) > 0 {
-		urlStr = urlStr + "?" + queryEncode(queryValues)
+		urlStr = urlStr + "?" + queryValues.Encode()
 	}
 	return urlStr
 }
@@ -1330,6 +1389,13 @@ func getPutObjectURL(endPoint, bucketName, objectName string) string {
 }
 
 func getPutObjectPartURL(endPoint, bucketName, objectName, uploadID, partNumber string) string {
+	queryValues := url.Values{}
+	queryValues.Set("uploadId", uploadID)
+	queryValues.Set("partNumber", partNumber)
+	return makeTestTargetURL(endPoint, bucketName, objectName, queryValues)
+}
+
+func getCopyObjectPartURL(endPoint, bucketName, objectName, uploadID, partNumber string) string {
 	queryValues := url.Values{}
 	queryValues.Set("uploadId", uploadID)
 	queryValues.Set("partNumber", partNumber)
@@ -1539,14 +1605,14 @@ func getListenBucketNotificationURL(endPoint, bucketName string, prefixes, suffi
 
 // returns temp root directory. `
 func getTestRoot() (string, error) {
-	return ioutil.TempDir(os.TempDir(), "api-")
+	return ioutil.TempDir(globalTestTmpDir, "api-")
 }
 
 // getRandomDisks - Creates a slice of N random disks, each of the form - minio-XXX
 func getRandomDisks(N int) ([]string, error) {
 	var erasureDisks []string
 	for i := 0; i < N; i++ {
-		path, err := ioutil.TempDir(os.TempDir(), "minio-")
+		path, err := ioutil.TempDir(globalTestTmpDir, "minio-")
 		if err != nil {
 			// Remove directories created so far.
 			removeRoots(erasureDisks)
@@ -1558,18 +1624,18 @@ func getRandomDisks(N int) ([]string, error) {
 }
 
 // initObjectLayer - Instantiates object layer and returns it.
-func initObjectLayer(endpoints []*url.URL) (ObjectLayer, []StorageAPI, error) {
+func initObjectLayer(endpoints EndpointList) (ObjectLayer, []StorageAPI, error) {
 	storageDisks, err := initStorageDisks(endpoints)
 	if err != nil {
 		return nil, nil, err
 	}
 
-	formattedDisks, err := waitForFormatDisks(true, endpoints, storageDisks)
+	formattedDisks, err := waitForFormatXLDisks(true, endpoints, storageDisks)
 	if err != nil {
 		return nil, nil, err
 	}
 
-	objLayer, err := newObjectLayer(formattedDisks)
+	objLayer, err := newXLObjectLayer(formattedDisks)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -1604,9 +1670,7 @@ func removeDiskN(disks []string, n int) {
 // Makes a entire new copy of a StorageAPI slice.
 func deepCopyStorageDisks(storageDisks []StorageAPI) []StorageAPI {
 	newStorageDisks := make([]StorageAPI, len(storageDisks))
-	for i, disk := range storageDisks {
-		newStorageDisks[i] = disk
-	}
+	copy(newStorageDisks, storageDisks)
 	return newStorageDisks
 }
 
@@ -1617,7 +1681,12 @@ func prepareNErroredDisks(storageDisks []StorageAPI, offline int, err error, t *
 	}
 
 	for i := 0; i < offline; i++ {
-		storageDisks[i] = &naughtyDisk{disk: &retryStorage{storageDisks[i]}, defaultErr: err}
+		storageDisks[i] = &naughtyDisk{disk: &retryStorage{
+			remoteStorage:    storageDisks[i],
+			maxRetryAttempts: 1,
+			retryUnit:        time.Millisecond,
+			retryCap:         time.Millisecond * 10,
+		}, defaultErr: err}
 	}
 	return storageDisks
 }
@@ -1634,12 +1703,8 @@ func prepareXLStorageDisks(t *testing.T) ([]StorageAPI, []string) {
 	if err != nil {
 		t.Fatal("Unexpected error: ", err)
 	}
-	endpoints, err := parseStorageEndpoints(fsDirs)
-	if err != nil {
-		t.Fatal("Unexpected error: ", err)
-	}
 
-	_, storageDisks, err := initObjectLayer(endpoints)
+	_, storageDisks, err := initObjectLayer(mustGetNewEndpointList(fsDirs...))
 	if err != nil {
 		removeRoots(fsDirs)
 		t.Fatal("Unable to initialize storage disks", err)
@@ -1651,20 +1716,43 @@ func prepareXLStorageDisks(t *testing.T) ([]StorageAPI, []string) {
 // initializes the specified API endpoints for the tests.
 // initialies the root and returns its path.
 // return credentials.
-func initAPIHandlerTest(obj ObjectLayer, endpoints []string) (bucketName string, apiRouter http.Handler, err error) {
+func initAPIHandlerTest(obj ObjectLayer, endpoints []string) (string, http.Handler, error) {
 	// get random bucket name.
-	bucketName = getRandomBucketName()
+	bucketName := getRandomBucketName()
 
 	// Create bucket.
-	err = obj.MakeBucket(bucketName)
+	err := obj.MakeBucketWithLocation(bucketName, "")
 	if err != nil {
 		// failed to create newbucket, return err.
 		return "", nil, err
 	}
-	// Register the API end points with XL/FS object layer.
+	// Register the API end points with XL object layer.
 	// Registering only the GetObject handler.
-	apiRouter = initTestAPIEndPoints(obj, endpoints)
-	return bucketName, apiRouter, nil
+	apiRouter := initTestAPIEndPoints(obj, endpoints)
+	var f http.HandlerFunc
+	f = func(w http.ResponseWriter, r *http.Request) {
+		r.RequestURI = r.URL.RequestURI()
+		apiRouter.ServeHTTP(w, r)
+	}
+	return bucketName, f, nil
+}
+
+// prepare test backend.
+// create FS/XL bankend.
+// return object layer, backend disks.
+func prepareTestBackend(instanceType string) (ObjectLayer, []string, error) {
+	switch instanceType {
+	// Total number of disks for XL backend is set to 16.
+	case XLTestStr:
+		return prepareXL()
+	default:
+		// return FS backend by default.
+		obj, disk, err := prepareFS()
+		if err != nil {
+			return nil, nil, err
+		}
+		return obj, []string{disk}, nil
+	}
 }
 
 // ExecObjectLayerAPIAnonTest - Helper function to validate object Layer API handler
@@ -1689,6 +1777,7 @@ func ExecObjectLayerAPIAnonTest(t *testing.T, testName, bucketName, objectName, 
 	failTestStr := func(testType, failMsg string) string {
 		return fmt.Sprintf("Minio %s: %s fail for \"%s\": \n<Error> %s", instanceType, testType, testName, failMsg)
 	}
+
 	// httptest Recorder to capture all the response by the http handler.
 	rec := httptest.NewRecorder()
 	// reading the body to preserve it so that it can be used again for second attempt of sending unsigned HTTP request.
@@ -1790,22 +1879,22 @@ func ExecObjectLayerAPIAnonTest(t *testing.T, testName, bucketName, objectName, 
 	}
 }
 
-// ExecObjectLayerAPINilTest - Sets the object layer to `nil`, and calls rhe registered object layer API endpoint, and assert the error response.
-// The purpose is to validate the API handlers response when the object layer is uninitialized.
-// Usage hint: Should be used at the end of the API end points tests (ex: check the last few lines of `testAPIListObjectPartsHandler`), need a sample HTTP request
-// to be sent as argument so that the relevant handler is called,
-// the handler registration is expected to be done since its called from within the API handler tests,
-// the reference to the registered HTTP handler has to be sent as an argument.
+// ExecObjectLayerAPINilTest - Sets the object layer to `nil`, and calls rhe registered object layer API endpoint,
+// and assert the error response. The purpose is to validate the API handlers response when the object layer is uninitialized.
+// Usage hint: Should be used at the end of the API end points tests (ex: check the last few lines of `testAPIListObjectPartsHandler`),
+// need a sample HTTP request to be sent as argument so that the relevant handler is called, the handler registration is expected
+// to be done since its called from within the API handler tests, the reference to the registered HTTP handler has to be sent
+// as an argument.
 func ExecObjectLayerAPINilTest(t TestErrHandler, bucketName, objectName, instanceType string, apiRouter http.Handler, req *http.Request) {
 	// httptest Recorder to capture all the response by the http handler.
 	rec := httptest.NewRecorder()
 
 	// The  API handler gets the referece to the object layer via the global object Layer,
 	// setting it to `nil` in order test for handlers response for uninitialized object layer.
-
 	globalObjLayerMutex.Lock()
 	globalObjectAPI = nil
 	globalObjLayerMutex.Unlock()
+
 	// call the HTTP handler.
 	apiRouter.ServeHTTP(rec, req)
 
@@ -1816,7 +1905,8 @@ func ExecObjectLayerAPINilTest(t TestErrHandler, bucketName, objectName, instanc
 		t.Errorf("Object API Nil Test expected to fail with %d, but failed with %d", serverNotInitializedErr, rec.Code)
 	}
 	// expected error response in bytes when objectLayer is not initialized, or set to `nil`.
-	expectedErrResponse := encodeResponse(getAPIErrorResponse(getAPIError(ErrServerNotInitialized), getGetObjectURL("", bucketName, objectName)))
+	expectedErrResponse := encodeResponse(getAPIErrorResponse(getAPIError(ErrServerNotInitialized),
+		getGetObjectURL("", bucketName, objectName)))
 
 	// HEAD HTTP Request doesn't contain body in its response,
 	// for other type of HTTP requests compare the response body content with the expected one.
@@ -1836,9 +1926,16 @@ func ExecObjectLayerAPINilTest(t TestErrHandler, bucketName, objectName, instanc
 // ExecObjectLayerAPITest - executes object layer API tests.
 // Creates single node and XL ObjectLayer instance, registers the specified API end points and runs test for both the layers.
 func ExecObjectLayerAPITest(t *testing.T, objAPITest objAPITestType, endpoints []string) {
+	// reset globals.
+	// this is to make sure that the tests are not affected by modified value.
+	resetTestGlobals()
+
+	// initialize NSLock.
+	initNSLock(false)
+
 	// initialize the server and obtain the credentials and root.
 	// credentials are necessary to sign the HTTP request.
-	rootPath, err := newTestConfig("us-east-1")
+	rootPath, err := newTestConfig(globalMinioDefaultRegion)
 	if err != nil {
 		t.Fatalf("Unable to initialize server config. %s", err)
 	}
@@ -1862,7 +1959,6 @@ func ExecObjectLayerAPITest(t *testing.T, objAPITest objAPITestType, endpoints [
 	if err != nil {
 		t.Fatalf("Initialzation of API handler tests failed: <ERROR> %s", err)
 	}
-	credentials = serverConfig.GetCredential()
 	// Executing the object layer tests for XL.
 	objAPITest(objLayer, XLTestStr, bucketXL, xlAPIRouter, credentials, t)
 	// clean up the temporary test backend.
@@ -1884,7 +1980,7 @@ type objTestDiskNotFoundType func(obj ObjectLayer, instanceType string, dirs []s
 func ExecObjectLayerTest(t TestErrHandler, objTest objTestType) {
 	// initialize the server and obtain the credentials and root.
 	// credentials are necessary to sign the HTTP request.
-	rootPath, err := newTestConfig("us-east-1")
+	rootPath, err := newTestConfig(globalMinioDefaultRegion)
 	if err != nil {
 		t.Fatal("Unexpected error", err)
 	}
@@ -1909,10 +2005,17 @@ func ExecObjectLayerTest(t TestErrHandler, objTest objTestType) {
 // ExecObjectLayerDiskAlteredTest - executes object layer tests while altering
 // disks in between tests. Creates XL ObjectLayer instance and runs test for XL layer.
 func ExecObjectLayerDiskAlteredTest(t *testing.T, objTest objTestDiskNotFoundType) {
+	configPath, err := newTestConfig(globalMinioDefaultRegion)
+	if err != nil {
+		t.Fatal("Failed to create config directory", err)
+	}
+	defer removeAll(configPath)
+
 	objLayer, fsDirs, err := prepareXL()
 	if err != nil {
 		t.Fatalf("Initialization of object layer failed for XL setup: %s", err)
 	}
+
 	// Executing the object layer tests for XL.
 	objTest(objLayer, XLTestStr, fsDirs, t)
 	defer removeRoots(fsDirs)
@@ -1924,7 +2027,7 @@ type objTestStaleFilesType func(obj ObjectLayer, instanceType string, dirs []str
 // ExecObjectLayerStaleFilesTest - executes object layer tests those leaves stale
 // files/directories under .minio/tmp.  Creates XL ObjectLayer instance and runs test for XL layer.
 func ExecObjectLayerStaleFilesTest(t *testing.T, objTest objTestStaleFilesType) {
-	configPath, err := newTestConfig("us-east-1")
+	configPath, err := newTestConfig(globalMinioDefaultRegion)
 	if err != nil {
 		t.Fatal("Failed to create config directory", err)
 	}
@@ -1935,11 +2038,7 @@ func ExecObjectLayerStaleFilesTest(t *testing.T, objTest objTestStaleFilesType) 
 	if err != nil {
 		t.Fatalf("Initialization of disks for XL setup: %s", err)
 	}
-	endpoints, err := parseStorageEndpoints(erasureDisks)
-	if err != nil {
-		t.Fatalf("Initialization of disks for XL setup: %s", err)
-	}
-	objLayer, _, err := initObjectLayer(endpoints)
+	objLayer, _, err := initObjectLayer(mustGetNewEndpointList(erasureDisks...))
 	if err != nil {
 		t.Fatalf("Initialization of object layer failed for XL setup: %s", err)
 	}
@@ -1990,6 +2089,9 @@ func registerBucketLevelFunc(bucket *router.Router, api objectAPIHandlers, apiFu
 		case "NewMultipart":
 			// Register New Multipart upload handler.
 			bucket.Methods("POST").Path("/{object:.+}").HandlerFunc(api.NewMultipartUploadHandler).Queries("uploads", "")
+		case "CopyObjectPart":
+			// Register CopyObjectPart handler.
+			bucket.Methods("PUT").Path("/{object:.+}").HeadersRegexp("X-Amz-Copy-Source", ".*?(\\/|%2F).*?").HandlerFunc(api.CopyObjectPartHandler).Queries("partNumber", "{partNumber:[0-9]+}", "uploadId", "{uploadId:.*}")
 		case "PutObjectPart":
 			// Register PutObjectPart handler.
 			bucket.Methods("PUT").Path("/{object:.+}").HandlerFunc(api.PutObjectPartHandler).Queries("partNumber", "{partNumber:[0-9]+}", "uploadId", "{uploadId:.*}")
@@ -2046,13 +2148,13 @@ func registerAPIFunctions(muxRouter *router.Router, objLayer ObjectLayer, apiFun
 	registerBucketLevelFunc(bucketRouter, api, apiFunctions...)
 }
 
-// Takes in XL/FS object layer, and the list of API end points to be tested/required, registers the API end points and returns the HTTP handler.
+// Takes in XL object layer, and the list of API end points to be tested/required, registers the API end points and returns the HTTP handler.
 // Need isolated registration of API end points while writing unit tests for end points.
 // All the API end points are registered only for the default case.
 func initTestAPIEndPoints(objLayer ObjectLayer, apiFunctions []string) http.Handler {
 	// initialize a new mux router.
 	// goriilla/mux is the library used to register all the routes and handle them.
-	muxRouter := router.NewRouter()
+	muxRouter := router.NewRouter().SkipClean(true)
 	if len(apiFunctions) > 0 {
 		// Iterate the list of API functions requested for and register them in mux HTTP handler.
 		registerAPIFunctions(muxRouter, objLayer, apiFunctions...)
@@ -2069,7 +2171,7 @@ func initTestWebRPCEndPoint(objLayer ObjectLayer) http.Handler {
 	globalObjLayerMutex.Unlock()
 
 	// Initialize router.
-	muxRouter := router.NewRouter()
+	muxRouter := router.NewRouter().SkipClean(true)
 	registerWebRouter(muxRouter)
 	return muxRouter
 }
@@ -2077,13 +2179,13 @@ func initTestWebRPCEndPoint(objLayer ObjectLayer) http.Handler {
 // Initialize browser RPC endpoint.
 func initTestBrowserPeerRPCEndPoint() http.Handler {
 	// Initialize router.
-	muxRouter := router.NewRouter()
+	muxRouter := router.NewRouter().SkipClean(true)
 	registerBrowserPeerRPCRouter(muxRouter)
 	return muxRouter
 }
 
 func StartTestBrowserPeerRPCServer(t TestErrHandler, instanceType string) TestServer {
-	root, err := newTestConfig("us-east-1")
+	root, err := newTestConfig(globalMinioDefaultRegion)
 	if err != nil {
 		t.Fatalf("%s", err)
 	}
@@ -2095,8 +2197,8 @@ func StartTestBrowserPeerRPCServer(t TestErrHandler, instanceType string) TestSe
 	credentials := serverConfig.GetCredential()
 
 	testRPCServer.Root = root
-	testRPCServer.AccessKey = credentials.AccessKeyID
-	testRPCServer.SecretKey = credentials.SecretAccessKey
+	testRPCServer.AccessKey = credentials.AccessKey
+	testRPCServer.SecretKey = credentials.SecretKey
 
 	// Initialize and run the TestServer.
 	testRPCServer.Server = httptest.NewServer(initTestBrowserPeerRPCEndPoint())
@@ -2104,7 +2206,7 @@ func StartTestBrowserPeerRPCServer(t TestErrHandler, instanceType string) TestSe
 }
 
 func StartTestS3PeerRPCServer(t TestErrHandler) (TestServer, []string) {
-	root, err := newTestConfig("us-east-1")
+	root, err := newTestConfig(globalMinioDefaultRegion)
 	if err != nil {
 		t.Fatalf("%s", err)
 	}
@@ -2116,8 +2218,8 @@ func StartTestS3PeerRPCServer(t TestErrHandler) (TestServer, []string) {
 	credentials := serverConfig.GetCredential()
 
 	testRPCServer.Root = root
-	testRPCServer.AccessKey = credentials.AccessKeyID
-	testRPCServer.SecretKey = credentials.SecretAccessKey
+	testRPCServer.AccessKey = credentials.AccessKey
+	testRPCServer.SecretKey = credentials.SecretKey
 
 	// init disks
 	objLayer, fsDirs, err := prepareXL()
@@ -2131,7 +2233,7 @@ func StartTestS3PeerRPCServer(t TestErrHandler) (TestServer, []string) {
 	globalObjLayerMutex.Unlock()
 
 	// Register router on a new mux
-	muxRouter := router.NewRouter()
+	muxRouter := router.NewRouter().SkipClean(true)
 	err = registerS3PeerRPCRouter(muxRouter)
 	if err != nil {
 		t.Fatalf("%s", err)
@@ -2234,4 +2336,53 @@ func generateTLSCertKey(host string) ([]byte, []byte, error) {
 	pem.Encode(keyOut, pemBlockForKey(priv))
 
 	return certOut.Bytes(), keyOut.Bytes(), nil
+}
+
+func mustGetNewEndpointList(args ...string) (endpoints EndpointList) {
+	if len(args) == 1 {
+		endpoint, err := NewEndpoint(args[0])
+		fatalIf(err, "unable to create new endpoint")
+		endpoints = append(endpoints, endpoint)
+	} else {
+		var err error
+		endpoints, err = NewEndpointList(args...)
+		fatalIf(err, "unable to create new endpoint list")
+	}
+
+	return endpoints
+}
+
+func getEndpointsLocalAddr(endpoints EndpointList) string {
+	for _, endpoint := range endpoints {
+		if endpoint.IsLocal && endpoint.Type() == URLEndpointType {
+			return endpoint.Host
+		}
+	}
+
+	return globalMinioHost + ":" + globalMinioPort
+}
+
+// fetches a random number between range min-max.
+func getRandomRange(min, max int, seed int64) int {
+	// special value -1 means no explicit seeding.
+	if seed != -1 {
+		rand.Seed(seed)
+	}
+	return rand.Intn(max-min) + min
+}
+
+// Randomizes the order of bytes in the byte array
+// using Knuth Fisher-Yates shuffle algorithm.
+func randomizeBytes(s []byte, seed int64) []byte {
+	// special value -1 means no explicit seeding.
+	if seed != -1 {
+		rand.Seed(seed)
+	}
+	n := len(s)
+	var j int
+	for i := 0; i < n-1; i++ {
+		j = i + rand.Intn(n-i)
+		s[i], s[j] = s[j], s[i]
+	}
+	return s
 }

@@ -20,7 +20,6 @@ package cmd
 
 import (
 	"io/ioutil"
-	"os"
 	"path"
 	"syscall"
 	"testing"
@@ -36,7 +35,7 @@ func getUmask() int {
 
 // Tests if the directory and file creations happen with proper umask.
 func TestIsValidUmaskVol(t *testing.T) {
-	tmpPath, err := ioutil.TempDir(os.TempDir(), "minio-")
+	tmpPath, err := ioutil.TempDir(globalTestTmpDir, "minio-")
 	if err != nil {
 		t.Fatalf("Initializing temporary directory failed with %s.", err)
 	}
@@ -62,7 +61,7 @@ func TestIsValidUmaskVol(t *testing.T) {
 	defer removeAll(tmpPath)
 
 	// Stat to get permissions bits.
-	st, err := os.Stat(path.Join(tmpPath, testCase.volName))
+	st, err := osStat(path.Join(tmpPath, testCase.volName))
 	if err != nil {
 		t.Fatalf("Stat failed with %s expected to pass.", err)
 	}
@@ -78,7 +77,7 @@ func TestIsValidUmaskVol(t *testing.T) {
 
 // Tests if the file creations happen with proper umask.
 func TestIsValidUmaskFile(t *testing.T) {
-	tmpPath, err := ioutil.TempDir(os.TempDir(), "minio-")
+	tmpPath, err := ioutil.TempDir(globalTestTmpDir, "minio-")
 	if err != nil {
 		t.Fatalf("Initializing temporary directory failed with %s.", err)
 	}

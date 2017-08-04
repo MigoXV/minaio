@@ -1,5 +1,5 @@
 /*
- * Minio Cloud Storage, (C) 2015, 2016 Minio, Inc.
+ * Minio Cloud Storage, (C) 2015, 2016, 2017 Minio, Inc.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -17,33 +17,42 @@
 package cmd
 
 import (
+	"crypto/tls"
 	"crypto/x509"
 	"os"
-	"strings"
+	"runtime"
 	"time"
 
 	humanize "github.com/dustin/go-humanize"
 	"github.com/fatih/color"
-	"github.com/minio/cli"
-	"github.com/minio/mc/pkg/console"
-	"github.com/minio/minio/pkg/objcache"
-)
-
-// Global constants for Minio.
-const (
-	minGoVersion = ">= 1.7" // Minio requires at least Go v1.7
+	miniohttp "github.com/minio/minio/pkg/http"
 )
 
 // minio configuration related constants.
 const (
-	globalMinioConfigVersion      = "10"
-	globalMinioConfigDir          = ".minio"
-	globalMinioCertsDir           = "certs"
-	globalMinioCertsCADir         = "CAs"
-	globalMinioCertFile           = "public.crt"
-	globalMinioKeyFile            = "private.key"
-	globalMinioConfigFile         = "config.json"
 	globalMinioCertExpireWarnDays = time.Hour * 24 * 30 // 30 days.
+
+	globalMinioDefaultRegion = ""
+	// This is a sha256 output of ``arn:aws:iam::minio:user/admin``,
+	// this is kept in present form to be compatible with S3 owner ID
+	// requirements -
+	//
+	// ```
+	//    The canonical user ID is the Amazon S3–only concept.
+	//    It is 64-character obfuscated version of the account ID.
+	// ```
+	// http://docs.aws.amazon.com/AmazonS3/latest/dev/example-walkthroughs-managing-access-example4.html
+	globalMinioDefaultOwnerID      = "02d6176db174dc93cb1b899f7c6078f08654445fe8cf1b6ce98d8855f66bdbf4"
+	globalMinioDefaultStorageClass = "STANDARD"
+	globalWindowsOSName            = "windows"
+	globalNetBSDOSName             = "netbsd"
+	globalSolarisOSName            = "solaris"
+	globalMinioModeFS              = "mode-server-fs"
+	globalMinioModeXL              = "mode-server-xl"
+	globalMinioModeDistXL          = "mode-server-distributed-xl"
+	globalMinioModeGatewayAzure    = "mode-gateway-azure"
+	globalMinioModeGatewayS3       = "mode-gateway-s3"
+	globalMinioModeGatewayGCS      = "mode-gateway-gcs"
 	// Add new global values here.
 )
 
@@ -52,39 +61,80 @@ const (
 	// can reach that size according to https://aws.amazon.com/articles/1434
 	maxFormFieldSize = int64(1 * humanize.MiByte)
 
+	// Limit memory allocation to store multipart data
+	maxFormMemory = int64(5 * humanize.MiByte)
+
 	// The maximum allowed difference between the request generation time and the server processing time
 	globalMaxSkewTime = 15 * time.Minute
 )
 
 var (
-	globalQuiet     = false               // quiet flag set via command line.
-	globalConfigDir = mustGetConfigPath() // config-dir flag set via command line
-	// Add new global flags here.
+	// Indicates if the running minio server is distributed setup.
+	globalIsDistXL = false
 
-	globalIsDistXL = false // "Is Distributed?" flag.
+	// Indicates if the running minio server is an erasure-code backend.
+	globalIsXL = false
 
-	// This flag is set to 'true' by default, it is set to `false`
-	// when MINIO_BROWSER env is set to 'off'.
-	globalIsBrowserEnabled = !strings.EqualFold(os.Getenv("MINIO_BROWSER"), "off")
+	// This flag is set to 'true' by default
+	globalIsBrowserEnabled = true
 
-	// Maximum cache size. Defaults to disabled.
-	// Caching is enabled only for RAM size > 8GiB.
-	globalMaxCacheSize = uint64(0)
+	// This flag is set to 'true' when MINIO_BROWSER env is set.
+	globalIsEnvBrowser = false
 
-	// Cache expiry.
-	globalCacheExpiry = objcache.DefaultExpiry
+	// Set to true if credentials were passed from env, default is false.
+	globalIsEnvCreds = false
+
+	// This flag is set to 'true' wen MINIO_REGION env is set.
+	globalIsEnvRegion = false
+
+	// This flag is set to 'us-east-1' by default
+	globalServerRegion = globalMinioDefaultRegion
+
+	// Maximum size of internal objects parts
+	globalPutPartSize = int64(64 * 1024 * 1024)
+
 	// Minio local server address (in `host:port` format)
 	globalMinioAddr = ""
 	// Minio default port, can be changed through command line.
 	globalMinioPort = "9000"
 	// Holds the host that was passed using --address
 	globalMinioHost = ""
+
 	// Peer communication struct
 	globalS3Peers = s3Peers{}
 
 	// CA root certificates, a nil value means system certs pool will be used
 	globalRootCAs *x509.CertPool
 
+	// IsSSL indicates if the server is configured with SSL.
+	globalIsSSL bool
+
+	globalTLSCertificate *tls.Certificate
+
+	globalHTTPServer        *miniohttp.Server
+	globalHTTPServerErrorCh = make(chan error)
+	globalOSSignalCh        = make(chan os.Signal, 1)
+
+	// List of admin peers.
+	globalAdminPeers = adminPeers{}
+
+	// Minio server user agent string.
+	globalServerUserAgent = "Minio/" + ReleaseTag + " (" + runtime.GOOS + "; " + runtime.GOARCH + ")"
+
+	globalEndpoints EndpointList
+
+	// Global server's network statistics
+	globalConnStats = newConnStats()
+
+	// Global HTTP request statisitics
+	globalHTTPStats = newHTTPStats()
+
+	// Time when object layer was initialized on start up.
+	globalBootTime time.Time
+
+	globalActiveCred         credential
+	globalPublicCerts        []*x509.Certificate
+	globalXLObjCacheDisabled bool
 	// Add new variable global values here.
 )
 
@@ -96,24 +146,27 @@ var (
 
 // global colors.
 var (
-	colorRed   = color.New(color.FgRed).SprintFunc()
-	colorBold  = color.New(color.Bold).SprintFunc()
-	colorBlue  = color.New(color.FgBlue).SprintfFunc()
-	colorGreen = color.New(color.FgGreen).SprintfFunc()
+	colorBold   = color.New(color.Bold).SprintFunc()
+	colorBlue   = color.New(color.FgBlue).SprintfFunc()
+	colorYellow = color.New(color.FgYellow).SprintfFunc()
 )
 
-// Parse command arguments and set global variables accordingly
-func setGlobalsFromContext(c *cli.Context) {
-	// Set config dir
-	switch {
-	case c.IsSet("config-dir"):
-		globalConfigDir = c.String("config-dir")
-	case c.GlobalIsSet("config-dir"):
-		globalConfigDir = c.GlobalString("config-dir")
+// Returns minio global information, as a key value map.
+// returned list of global values is not an exhaustive
+// list. Feel free to add new relevant fields.
+func getGlobalInfo() (globalInfo map[string]interface{}) {
+	globalInfo = map[string]interface{}{
+		"isDistXL":         globalIsDistXL,
+		"isXL":             globalIsXL,
+		"isBrowserEnabled": globalIsBrowserEnabled,
+		"isEnvBrowser":     globalIsEnvBrowser,
+		"isEnvCreds":       globalIsEnvCreds,
+		"isEnvRegion":      globalIsEnvRegion,
+		"isSSL":            globalIsSSL,
+		"serverRegion":     globalServerRegion,
+		"serverUserAgent":  globalServerUserAgent,
+		// Add more relevant global settings here.
 	}
-	if globalConfigDir == "" {
-		console.Fatalf("Unable to get config file. Config directory is empty.")
-	}
-	// Set global quiet flag.
-	globalQuiet = c.Bool("quiet") || c.GlobalBool("quiet")
+
+	return globalInfo
 }

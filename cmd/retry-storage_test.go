@@ -1,5 +1,5 @@
 /*
- * Minio Cloud Storage, (C) 2016 Minio, Inc.
+ * Minio Cloud Storage, (C) 2016, 2017 Minio, Inc.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -18,14 +18,16 @@ package cmd
 
 import (
 	"bytes"
-	"net/rpc"
+	"crypto/sha256"
+	"encoding/hex"
 	"reflect"
 	"testing"
+	"time"
 )
 
 // Tests retry storage.
 func TestRetryStorage(t *testing.T) {
-	root, err := newTestConfig("us-east-1")
+	root, err := newTestConfig(globalMinioDefaultRegion)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -40,9 +42,14 @@ func TestRetryStorage(t *testing.T) {
 		if !ok {
 			t.Fatal("storage disk is not *retryStorage type")
 		}
-		storageDisks[i] = &retryStorage{newNaughtyDisk(retryDisk, map[int]error{
-			1: rpc.ErrShutdown,
-		}, nil)}
+		storageDisks[i] = &retryStorage{
+			remoteStorage: newNaughtyDisk(retryDisk, map[int]error{
+				1: errDiskNotFound,
+			}, nil),
+			maxRetryAttempts: 1,
+			retryUnit:        time.Millisecond,
+			retryCap:         time.Millisecond * 10,
+		}
 	}
 
 	// Validate all the conditions for retrying calls.
@@ -53,15 +60,20 @@ func TestRetryStorage(t *testing.T) {
 		if !ok {
 			t.Fatal("storage disk is not *retryStorage type")
 		}
-		storageDisks[i] = &retryStorage{newNaughtyDisk(retryDisk, map[int]error{
-			1: rpc.ErrShutdown,
-		}, nil)}
+		storageDisks[i] = &retryStorage{
+			remoteStorage: newNaughtyDisk(retryDisk, map[int]error{
+				1: errDiskNotFound,
+			}, nil),
+			maxRetryAttempts: 1,
+			retryUnit:        time.Millisecond,
+			retryCap:         time.Millisecond * 10,
+		}
 	}
 
 	for _, disk := range storageDisks {
 		err = disk.Init()
-		if err != rpc.ErrShutdown {
-			t.Fatal("Expected rpc.ErrShutdown, got", err)
+		if err != errDiskNotFound {
+			t.Fatal("Expected errDiskNotFound, got", err)
 		}
 	}
 
@@ -78,9 +90,14 @@ func TestRetryStorage(t *testing.T) {
 		if !ok {
 			t.Fatal("storage disk is not *retryStorage type")
 		}
-		storageDisks[i] = &retryStorage{newNaughtyDisk(retryDisk, map[int]error{
-			1: rpc.ErrShutdown,
-		}, nil)}
+		storageDisks[i] = &retryStorage{
+			remoteStorage: newNaughtyDisk(retryDisk, map[int]error{
+				1: errDiskNotFound,
+			}, nil),
+			maxRetryAttempts: 1,
+			retryUnit:        time.Millisecond,
+			retryCap:         time.Millisecond * 10,
+		}
 	}
 
 	for _, disk := range storageDisks {
@@ -98,9 +115,14 @@ func TestRetryStorage(t *testing.T) {
 		if !ok {
 			t.Fatal("storage disk is not *retryStorage type")
 		}
-		storageDisks[i] = &retryStorage{newNaughtyDisk(retryDisk, map[int]error{
-			1: rpc.ErrShutdown,
-		}, nil)}
+		storageDisks[i] = &retryStorage{
+			remoteStorage: newNaughtyDisk(retryDisk, map[int]error{
+				1: errDiskNotFound,
+			}, nil),
+			maxRetryAttempts: 1,
+			retryUnit:        time.Millisecond,
+			retryCap:         time.Millisecond * 10,
+		}
 	}
 
 	for _, disk := range storageDisks {
@@ -115,9 +137,14 @@ func TestRetryStorage(t *testing.T) {
 		if !ok {
 			t.Fatal("storage disk is not *retryStorage type")
 		}
-		storageDisks[i] = &retryStorage{newNaughtyDisk(retryDisk, map[int]error{
-			1: rpc.ErrShutdown,
-		}, nil)}
+		storageDisks[i] = &retryStorage{
+			remoteStorage: newNaughtyDisk(retryDisk, map[int]error{
+				1: errDiskNotFound,
+			}, nil),
+			maxRetryAttempts: 1,
+			retryUnit:        time.Millisecond,
+			retryCap:         time.Millisecond * 10,
+		}
 	}
 
 	for _, disk := range storageDisks {
@@ -132,9 +159,14 @@ func TestRetryStorage(t *testing.T) {
 		if !ok {
 			t.Fatal("storage disk is not *retryStorage type")
 		}
-		storageDisks[i] = &retryStorage{newNaughtyDisk(retryDisk, map[int]error{
-			1: rpc.ErrShutdown,
-		}, nil)}
+		storageDisks[i] = &retryStorage{
+			remoteStorage: newNaughtyDisk(retryDisk, map[int]error{
+				1: errDiskNotFound,
+			}, nil),
+			maxRetryAttempts: 1,
+			retryUnit:        time.Millisecond,
+			retryCap:         time.Millisecond * 10,
+		}
 	}
 
 	for _, disk := range storageDisks {
@@ -152,9 +184,14 @@ func TestRetryStorage(t *testing.T) {
 		if !ok {
 			t.Fatal("storage disk is not *retryStorage type")
 		}
-		storageDisks[i] = &retryStorage{newNaughtyDisk(retryDisk, map[int]error{
-			1: rpc.ErrShutdown,
-		}, nil)}
+		storageDisks[i] = &retryStorage{
+			remoteStorage: newNaughtyDisk(retryDisk, map[int]error{
+				1: errDiskNotFound,
+			}, nil),
+			maxRetryAttempts: 1,
+			retryUnit:        time.Millisecond,
+			retryCap:         time.Millisecond * 10,
+		}
 	}
 
 	for _, disk := range storageDisks {
@@ -169,9 +206,14 @@ func TestRetryStorage(t *testing.T) {
 		if !ok {
 			t.Fatal("storage disk is not *retryStorage type")
 		}
-		storageDisks[i] = &retryStorage{newNaughtyDisk(retryDisk, map[int]error{
-			1: rpc.ErrShutdown,
-		}, nil)}
+		storageDisks[i] = &retryStorage{
+			remoteStorage: newNaughtyDisk(retryDisk, map[int]error{
+				1: errDiskNotFound,
+			}, nil),
+			maxRetryAttempts: 1,
+			retryUnit:        time.Millisecond,
+			retryCap:         time.Millisecond * 10,
+		}
 	}
 
 	for _, disk := range storageDisks {
@@ -186,9 +228,14 @@ func TestRetryStorage(t *testing.T) {
 		if !ok {
 			t.Fatal("storage disk is not *retryStorage type")
 		}
-		storageDisks[i] = &retryStorage{newNaughtyDisk(retryDisk, map[int]error{
-			1: rpc.ErrShutdown,
-		}, nil)}
+		storageDisks[i] = &retryStorage{
+			remoteStorage: newNaughtyDisk(retryDisk, map[int]error{
+				1: errDiskNotFound,
+			}, nil),
+			maxRetryAttempts: 1,
+			retryUnit:        time.Millisecond,
+			retryCap:         time.Millisecond * 10,
+		}
 	}
 
 	for _, disk := range storageDisks {
@@ -203,9 +250,14 @@ func TestRetryStorage(t *testing.T) {
 		if !ok {
 			t.Fatal("storage disk is not *retryStorage type")
 		}
-		storageDisks[i] = &retryStorage{newNaughtyDisk(retryDisk, map[int]error{
-			1: rpc.ErrShutdown,
-		}, nil)}
+		storageDisks[i] = &retryStorage{
+			remoteStorage: newNaughtyDisk(retryDisk, map[int]error{
+				1: errDiskNotFound,
+			}, nil),
+			maxRetryAttempts: 1,
+			retryUnit:        time.Millisecond,
+			retryCap:         time.Millisecond * 10,
+		}
 	}
 
 	for _, disk := range storageDisks {
@@ -224,9 +276,14 @@ func TestRetryStorage(t *testing.T) {
 		if !ok {
 			t.Fatal("storage disk is not *retryStorage type")
 		}
-		storageDisks[i] = &retryStorage{newNaughtyDisk(retryDisk, map[int]error{
-			1: rpc.ErrShutdown,
-		}, nil)}
+		storageDisks[i] = &retryStorage{
+			remoteStorage: newNaughtyDisk(retryDisk, map[int]error{
+				1: errDiskNotFound,
+			}, nil),
+			maxRetryAttempts: 1,
+			retryUnit:        time.Millisecond,
+			retryCap:         time.Millisecond * 10,
+		}
 	}
 
 	for _, disk := range storageDisks {
@@ -234,6 +291,31 @@ func TestRetryStorage(t *testing.T) {
 		var n int64
 		if n, err = disk.ReadFile("existent", "path", 7, buf2); err != nil {
 			t.Fatal(err)
+		}
+		if err != nil {
+			t.Error("Error in ReadFile", err)
+		}
+		if n != 5 {
+			t.Fatalf("Expected 5, got %d", n)
+		}
+		if !bytes.Equal(buf2, []byte("World")) {
+			t.Fatalf("Expected `World`, got %s", string(buf2))
+		}
+	}
+
+	sha256Hash := func(s string) string {
+		k := sha256.Sum256([]byte(s))
+		return hex.EncodeToString(k[:])
+	}
+	for _, disk := range storageDisks {
+		var buf2 = make([]byte, 5)
+		var n int64
+		if n, err = disk.ReadFileWithVerify("existent", "path", 7, buf2,
+			HashSha256, sha256Hash("Hello, World")); err != nil {
+			t.Fatal(err)
+		}
+		if err != nil {
+			t.Error("Error in ReadFileWithVerify", err)
 		}
 		if n != 5 {
 			t.Fatalf("Expected 5, got %d", n)
@@ -249,9 +331,14 @@ func TestRetryStorage(t *testing.T) {
 		if !ok {
 			t.Fatal("storage disk is not *retryStorage type")
 		}
-		storageDisks[i] = &retryStorage{newNaughtyDisk(retryDisk, map[int]error{
-			1: rpc.ErrShutdown,
-		}, nil)}
+		storageDisks[i] = &retryStorage{
+			remoteStorage: newNaughtyDisk(retryDisk, map[int]error{
+				1: errDiskNotFound,
+			}, nil),
+			maxRetryAttempts: 1,
+			retryUnit:        time.Millisecond,
+			retryCap:         time.Millisecond * 10,
+		}
 	}
 
 	for _, disk := range storageDisks {
@@ -269,9 +356,14 @@ func TestRetryStorage(t *testing.T) {
 		if !ok {
 			t.Fatal("storage disk is not *retryStorage type")
 		}
-		storageDisks[i] = &retryStorage{newNaughtyDisk(retryDisk, map[int]error{
-			1: rpc.ErrShutdown,
-		}, nil)}
+		storageDisks[i] = &retryStorage{
+			remoteStorage: newNaughtyDisk(retryDisk, map[int]error{
+				1: errDiskNotFound,
+			}, nil),
+			maxRetryAttempts: 1,
+			retryUnit:        time.Millisecond,
+			retryCap:         time.Millisecond * 10,
+		}
 	}
 
 	for _, disk := range storageDisks {
@@ -286,9 +378,14 @@ func TestRetryStorage(t *testing.T) {
 		if !ok {
 			t.Fatal("storage disk is not *retryStorage type")
 		}
-		storageDisks[i] = &retryStorage{newNaughtyDisk(retryDisk, map[int]error{
-			1: rpc.ErrShutdown,
-		}, nil)}
+		storageDisks[i] = &retryStorage{
+			remoteStorage: newNaughtyDisk(retryDisk, map[int]error{
+				1: errDiskNotFound,
+			}, nil),
+			maxRetryAttempts: 1,
+			retryUnit:        time.Millisecond,
+			retryCap:         time.Millisecond * 10,
+		}
 	}
 
 	for _, disk := range storageDisks {
@@ -307,9 +404,14 @@ func TestRetryStorage(t *testing.T) {
 		if !ok {
 			t.Fatal("storage disk is not *retryStorage type")
 		}
-		storageDisks[i] = &retryStorage{newNaughtyDisk(retryDisk, map[int]error{
-			1: rpc.ErrShutdown,
-		}, nil)}
+		storageDisks[i] = &retryStorage{
+			remoteStorage: newNaughtyDisk(retryDisk, map[int]error{
+				1: errDiskNotFound,
+			}, nil),
+			maxRetryAttempts: 1,
+			retryUnit:        time.Millisecond,
+			retryCap:         time.Millisecond * 10,
+		}
 	}
 
 	for _, disk := range storageDisks {
