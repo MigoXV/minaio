@@ -1,3 +1,5 @@
+// +build !linux
+
 /*
  * Minio Cloud Storage, (C) 2017 Minio, Inc.
  *
@@ -14,4 +16,10 @@
  * limitations under the License.
  */
 
-package cmd
+package mountinfo
+
+// CheckCrossDevice - check if any input path has multiple sub-mounts.
+// this is a dummy function and returns nil for now.
+func CheckCrossDevice(paths []string) error {
+	return nil
+}
