@@ -1,3 +1,5 @@
+// +build !linux
+
 /*
  * Minio Cloud Storage, (C) 2017 Minio, Inc.
  *
@@ -14,18 +16,11 @@
  * limitations under the License.
  */
 
-package cmd
+package sys
 
-import "testing"
+import "errors"
 
-func TestToErrIsNil(t *testing.T) {
-	if toObjectErr(nil) != nil {
-		t.Errorf("Test expected to return nil, failed instead got a non-nil value %s", toObjectErr(nil))
-	}
-	if toStorageErr(nil) != nil {
-		t.Errorf("Test expected to return nil, failed instead got a non-nil value %s", toStorageErr(nil))
-	}
-	if toAPIErrorCode(nil) != ErrNone {
-		t.Errorf("Test expected error code to be ErrNone, failed instead provided %d", toAPIErrorCode(nil))
-	}
+// GetMaxThreads returns the maximum number of threads that the system can create.
+func GetMaxThreads() (int, error) {
+	return 0, errors.New("getting max threads is not supported")
 }

@@ -1,5 +1,7 @@
+// +build linux
+
 /*
- * Minio Cloud Storage, (C) 2015 Minio, Inc.
+ * Minio Cloud Storage, (C) 2017 Minio, Inc.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -14,13 +16,23 @@
  * limitations under the License.
  */
 
-package cmd
+package sys
 
 import (
-	"testing"
-
-	. "gopkg.in/check.v1"
+	"io/ioutil"
+	"strconv"
+	"strings"
 )
 
-// Hook up gocheck into the "go test" runner.
-func Test(t *testing.T) { TestingT(t) }
+// GetMaxThreads returns the maximum number of threads that the system can create.
+func GetMaxThreads() (int, error) {
+	sysMaxThreadsStr, err := ioutil.ReadFile("/proc/sys/kernel/threads-max")
+	if err != nil {
+		return 0, err
+	}
+	sysMaxThreads, err := strconv.Atoi(strings.TrimSpace(string(sysMaxThreadsStr)))
+	if err != nil {
+		return 0, err
+	}
+	return sysMaxThreads, nil
+}
