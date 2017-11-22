@@ -30,16 +30,14 @@ import (
 	"strings"
 	"time"
 
-	"golang.org/x/oauth2/google"
-
 	"cloud.google.com/go/storage"
-	cloudresourcemanager "google.golang.org/api/cloudresourcemanager/v1"
-	"google.golang.org/api/googleapi"
-	"google.golang.org/api/iterator"
-
+	"github.com/minio/cli"
 	minio "github.com/minio/minio-go"
 	"github.com/minio/minio-go/pkg/policy"
 	"github.com/minio/minio/pkg/hash"
+	"google.golang.org/api/googleapi"
+	"google.golang.org/api/iterator"
+	"google.golang.org/api/option"
 )
 
 var (
@@ -78,7 +76,84 @@ const (
 
 	// Project ID key in credentials.json
 	gcsProjectIDKey = "project_id"
+
+	gcsBackend = "gcs"
 )
+
+func init() {
+	const gcsGatewayTemplate = `NAME:
+  {{.HelpName}} - {{.Usage}}
+
+USAGE:
+  {{.HelpName}} {{if .VisibleFlags}}[FLAGS]{{end}} [PROJECTID]
+{{if .VisibleFlags}}
+FLAGS:
+  {{range .VisibleFlags}}{{.}}
+  {{end}}{{end}}
+PROJECTID:
+  GCS project-id should be provided if GOOGLE_APPLICATION_CREDENTIALS environmental variable is not set.
+
+ENVIRONMENT VARIABLES:
+  ACCESS:
+     MINIO_ACCESS_KEY: Username or access key of GCS.
+     MINIO_SECRET_KEY: Password or secret key of GCS.
+
+  BROWSER:
+     MINIO_BROWSER: To disable web browser access, set this value to "off".
+
+  GCS credentials file:
+     GOOGLE_APPLICATION_CREDENTIALS: Path to credentials.json
+
+EXAMPLES:
+  1. Start minio gateway server for GCS backend.
+      $ export GOOGLE_APPLICATION_CREDENTIALS=/path/to/credentials.json
+      (Instructions to generate credentials : https://developers.google.com/identity/protocols/application-default-credentials)
+      $ export MINIO_ACCESS_KEY=accesskey
+      $ export MINIO_SECRET_KEY=secretkey
+      $ {{.HelpName}} mygcsprojectid
+
+`
+
+	MustRegisterGatewayCommand(cli.Command{
+		Name:               gcsBackend,
+		Usage:              "Google Cloud Storage.",
+		Action:             gcsGatewayMain,
+		CustomHelpTemplate: gcsGatewayTemplate,
+		Flags:              append(serverFlags, globalFlags...),
+		HideHelpCommand:    true,
+	})
+}
+
+// Handler for 'minio gateway gcs' command line.
+func gcsGatewayMain(ctx *cli.Context) {
+	projectID := ctx.Args().First()
+	if projectID == "" && os.Getenv("GOOGLE_APPLICATION_CREDENTIALS") == "" {
+		errorIf(errGCSProjectIDNotFound, "project-id should be provided as argument or GOOGLE_APPLICATION_CREDENTIALS should be set with path to credentials.json")
+		cli.ShowCommandHelpAndExit(ctx, "gcs", 1)
+	}
+	if projectID != "" && !isValidGCSProjectIDFormat(projectID) {
+		errorIf(errGCSInvalidProjectID, "Unable to start GCS gateway with %s", ctx.Args().First())
+		cli.ShowCommandHelpAndExit(ctx, "gcs", 1)
+	}
+
+	startGateway(ctx, &GCSGateway{projectID})
+}
+
+// GCSGateway implements Gateway.
+type GCSGateway struct {
+	projectID string
+}
+
+// Name returns the name of gcs gatewaylayer.
+func (g *GCSGateway) Name() string {
+	return gcsBackend
+}
+
+// NewGatewayLayer returns gcs gatewaylayer.
+func (g *GCSGateway) NewGatewayLayer() (GatewayLayer, error) {
+	log.Println(colorYellow("\n               *** Warning: Not Ready for Production ***"))
+	return newGCSGatewayLayer(g.projectID)
+}
 
 // Stored in gcs.json - Contents of this file is not used anywhere. It can be
 // used for debugging purposes.
@@ -116,11 +191,15 @@ func gcsToObjectError(err error, params ...string) error {
 
 	bucket := ""
 	object := ""
+	uploadID := ""
 	if len(params) >= 1 {
 		bucket = params[0]
 	}
 	if len(params) == 2 {
 		object = params[1]
+	}
+	if len(params) == 3 {
+		uploadID = params[2]
 	}
 
 	// in some cases just a plain error is being returned
@@ -132,9 +211,15 @@ func gcsToObjectError(err error, params ...string) error {
 		e.e = err
 		return e
 	case "storage: object doesn't exist":
-		err = ObjectNotFound{
-			Bucket: bucket,
-			Object: object,
+		if uploadID != "" {
+			err = InvalidUploadID{
+				UploadID: uploadID,
+			}
+		} else {
+			err = ObjectNotFound{
+				Bucket: bucket,
+				Object: object,
+			}
 		}
 		e.e = err
 		return e
@@ -210,47 +295,6 @@ func isValidGCSProjectIDFormat(projectID string) bool {
 	return gcsProjectIDRegex.MatchString(projectID)
 }
 
-// checkGCSProjectID - checks if the project ID does really exist using resource manager API.
-func checkGCSProjectID(ctx context.Context, projectID string) error {
-	// Check if a project id associated to the current account does really exist
-	resourceManagerClient, err := google.DefaultClient(ctx, cloudresourcemanager.CloudPlatformReadOnlyScope)
-	if err != nil {
-		return err
-	}
-
-	baseSvc, err := cloudresourcemanager.New(resourceManagerClient)
-	if err != nil {
-		return err
-	}
-
-	projectSvc := cloudresourcemanager.NewProjectsService(baseSvc)
-
-	curPageToken := ""
-
-	// Iterate over projects list result pages and immediately return nil when
-	// the project ID is found.
-	for {
-		resp, err := projectSvc.List().PageToken(curPageToken).Context(ctx).Do()
-		if err != nil {
-			return fmt.Errorf("Error getting projects list: %s", err.Error())
-		}
-
-		for _, p := range resp.Projects {
-			if p.ProjectId == projectID {
-				return nil
-			}
-		}
-
-		if resp.NextPageToken != "" {
-			curPageToken = resp.NextPageToken
-		} else {
-			break
-		}
-	}
-
-	return errGCSProjectIDNotFound
-}
-
 // gcsGateway - Implements gateway for Minio and GCS compatible object storage servers.
 type gcsGateway struct {
 	gatewayUnsupported
@@ -275,8 +319,8 @@ func gcsParseProjectID(credsFile string) (projectID string, err error) {
 	return googleCreds[gcsProjectIDKey], err
 }
 
-// newGCSGateway returns gcs gatewaylayer
-func newGCSGateway(projectID string) (GatewayLayer, error) {
+// newGCSGatewayLayer returns gcs gatewaylayer
+func newGCSGatewayLayer(projectID string) (GatewayLayer, error) {
 	ctx := context.Background()
 
 	var err error
@@ -289,13 +333,10 @@ func newGCSGateway(projectID string) (GatewayLayer, error) {
 		}
 	}
 
-	err = checkGCSProjectID(ctx, projectID)
-	if err != nil {
-		return nil, err
-	}
-
 	// Initialize a GCS client.
-	client, err := storage.NewClient(ctx)
+	// Send user-agent in this format for Google to obtain usage insights while participating in the
+	// Google Cloud Technology Partners (https://cloud.google.com/partners/)
+	client, err := storage.NewClient(ctx, option.WithUserAgent(fmt.Sprintf("Minio/%s (GPN:Minio;)", Version)))
 	if err != nil {
 		return nil, err
 	}
@@ -764,7 +805,7 @@ func (l *gcsGateway) PutObject(bucket string, key string, data *hash.Reader, met
 
 	if _, err := io.Copy(w, data); err != nil {
 		// Close the object writer upon error.
-		w.Close()
+		w.CloseWithError(err)
 		return ObjectInfo{}, gcsToObjectError(traceError(err), bucket, key)
 	}
 
@@ -847,7 +888,7 @@ func (l *gcsGateway) ListMultipartUploads(bucket string, prefix string, keyMarke
 // an object layer compatible error upon any error.
 func (l *gcsGateway) checkUploadIDExists(bucket string, key string, uploadID string) error {
 	_, err := l.client.Bucket(bucket).Object(gcsMultipartMetaName(uploadID)).Attrs(l.ctx)
-	return gcsToObjectError(traceError(err), bucket, key)
+	return gcsToObjectError(traceError(err), bucket, key, uploadID)
 }
 
 // PutObjectPart puts a part of object in bucket
@@ -872,7 +913,6 @@ func (l *gcsGateway) PutObjectPart(bucket string, key string, uploadID string, p
 	}
 	// Make sure to close the object writer upon success.
 	w.Close()
-
 	return PartInfo{
 		PartNumber:   partNumber,
 		ETag:         etag,
@@ -927,13 +967,13 @@ func (l *gcsGateway) AbortMultipartUpload(bucket string, key string, uploadID st
 // to the number of components you can compose per second. This rate counts both the
 // components being appended to a composite object as well as the components being
 // copied when the composite object of which they are a part is copied.
-func (l *gcsGateway) CompleteMultipartUpload(bucket string, key string, uploadID string, uploadedParts []completePart) (ObjectInfo, error) {
+func (l *gcsGateway) CompleteMultipartUpload(bucket string, key string, uploadID string, uploadedParts []CompletePart) (ObjectInfo, error) {
 	meta := gcsMultipartMetaName(uploadID)
 	object := l.client.Bucket(bucket).Object(meta)
 
 	partZeroAttrs, err := object.Attrs(l.ctx)
 	if err != nil {
-		return ObjectInfo{}, gcsToObjectError(traceError(err), bucket, key)
+		return ObjectInfo{}, gcsToObjectError(traceError(err), bucket, key, uploadID)
 	}
 
 	r, err := object.NewReader(l.ctx)
@@ -960,9 +1000,26 @@ func (l *gcsGateway) CompleteMultipartUpload(bucket string, key string, uploadID
 	}
 
 	var parts []*storage.ObjectHandle
-	for _, uploadedPart := range uploadedParts {
+	partSizes := make([]int64, len(uploadedParts))
+	for i, uploadedPart := range uploadedParts {
 		parts = append(parts, l.client.Bucket(bucket).Object(gcsMultipartDataName(uploadID,
 			uploadedPart.PartNumber, uploadedPart.ETag)))
+		partAttr, pErr := l.client.Bucket(bucket).Object(gcsMultipartDataName(uploadID, uploadedPart.PartNumber, uploadedPart.ETag)).Attrs(l.ctx)
+		if pErr != nil {
+			return ObjectInfo{}, gcsToObjectError(traceError(pErr), bucket, key, uploadID)
+		}
+		partSizes[i] = partAttr.Size
+	}
+
+	// Error out if parts except last part sizing < 5MiB.
+	for i, size := range partSizes[:len(partSizes)-1] {
+		if size < globalMinPartSize {
+			return ObjectInfo{}, traceError(PartTooSmall{
+				PartNumber: uploadedParts[i].PartNumber,
+				PartSize:   size,
+				PartETag:   uploadedParts[i].ETag,
+			})
+		}
 	}
 
 	// Returns name of the composed object.

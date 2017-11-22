@@ -27,19 +27,93 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/Azure/azure-sdk-for-go/storage"
 	humanize "github.com/dustin/go-humanize"
+	"github.com/minio/cli"
 	"github.com/minio/minio-go/pkg/policy"
 	"github.com/minio/minio/pkg/hash"
 )
 
-const globalAzureAPIVersion = "2016-05-31"
-const azureBlockSize = 100 * humanize.MiByte
-const metadataObjectNameTemplate = globalMinioSysTmp + "multipart/v1/%s.%x/azure.json"
+const (
+	globalAzureAPIVersion      = "2016-05-31"
+	azureBlockSize             = 100 * humanize.MiByte
+	metadataObjectNameTemplate = globalMinioSysTmp + "multipart/v1/%s.%x/azure.json"
+	azureBackend               = "azure"
+)
+
+func init() {
+	const azureGatewayTemplate = `NAME:
+  {{.HelpName}} - {{.Usage}}
+
+USAGE:
+  {{.HelpName}} {{if .VisibleFlags}}[FLAGS]{{end}} [ENDPOINT]
+{{if .VisibleFlags}}
+FLAGS:
+  {{range .VisibleFlags}}{{.}}
+  {{end}}{{end}}
+ENDPOINT:
+  Azure server endpoint. Default ENDPOINT is https://core.windows.net
+
+ENVIRONMENT VARIABLES:
+  ACCESS:
+     MINIO_ACCESS_KEY: Username or access key of Azure storage.
+     MINIO_SECRET_KEY: Password or secret key of Azure storage.
+
+  BROWSER:
+     MINIO_BROWSER: To disable web browser access, set this value to "off".
+
+EXAMPLES:
+  1. Start minio gateway server for Azure Blob Storage backend.
+      $ export MINIO_ACCESS_KEY=azureaccountname
+      $ export MINIO_SECRET_KEY=azureaccountkey
+      $ {{.HelpName}}
+
+  2. Start minio gateway server for Azure Blob Storage backend on custom endpoint.
+      $ export MINIO_ACCESS_KEY=azureaccountname
+      $ export MINIO_SECRET_KEY=azureaccountkey
+      $ {{.HelpName}} https://azure.example.com
+
+`
+
+	MustRegisterGatewayCommand(cli.Command{
+		Name:               azureBackend,
+		Usage:              "Microsoft Azure Blob Storage.",
+		Action:             azureGatewayMain,
+		CustomHelpTemplate: azureGatewayTemplate,
+		Flags:              append(serverFlags, globalFlags...),
+		HideHelpCommand:    true,
+	})
+}
+
+// Handler for 'minio gateway azure' command line.
+func azureGatewayMain(ctx *cli.Context) {
+	// Validate gateway arguments.
+	host := ctx.Args().First()
+	// Validate gateway arguments.
+	fatalIf(validateGatewayArguments(ctx.GlobalString("address"), host), "Invalid argument")
+
+	startGateway(ctx, &AzureGateway{host})
+}
+
+// AzureGateway implements Gateway.
+type AzureGateway struct {
+	host string
+}
+
+// Name implements Gateway interface.
+func (g *AzureGateway) Name() string {
+	return azureBackend
+}
+
+// NewGatewayLayer initializes azure blob storage client and returns AzureObjects.
+func (g *AzureGateway) NewGatewayLayer() (GatewayLayer, error) {
+	return newAzureLayer(g.host)
+}
 
 // s3MetaToAzureProperties converts metadata meant for S3 PUT/COPY
 // object into Azure data structures - BlobMetadata and
@@ -665,7 +739,76 @@ func (a *azureObjects) ListObjectParts(bucket, object, uploadID string, partNumb
 		return result, err
 	}
 
-	// It's decided not to support List Object Parts, hence returning empty result.
+	result.Bucket = bucket
+	result.Object = object
+	result.UploadID = uploadID
+	result.MaxParts = maxParts
+
+	objBlob := a.client.GetContainerReference(bucket).GetBlobReference(object)
+	resp, err := objBlob.GetBlockList(storage.BlockListTypeUncommitted, nil)
+	if err != nil {
+		return result, azureToObjectError(traceError(err), bucket, object)
+	}
+	// Build a sorted list of parts and return the requested entries.
+	partsMap := make(map[int]PartInfo)
+	for _, block := range resp.UncommittedBlocks {
+		var partNumber int
+		var parsedUploadID string
+		var md5Hex string
+		if partNumber, _, parsedUploadID, md5Hex, err = azureParseBlockID(block.Name); err != nil {
+			return result, azureToObjectError(traceError(errUnexpected), bucket, object)
+		}
+		if parsedUploadID != uploadID {
+			continue
+		}
+		part, ok := partsMap[partNumber]
+		if !ok {
+			partsMap[partNumber] = PartInfo{
+				PartNumber: partNumber,
+				Size:       block.Size,
+				ETag:       md5Hex,
+			}
+			continue
+		}
+		if part.ETag != md5Hex {
+			// If two parts of same partNumber were uploaded with different contents
+			// return error as we won't be able to decide which the latest part is.
+			return result, azureToObjectError(traceError(errUnexpected), bucket, object)
+		}
+		part.Size += block.Size
+		partsMap[partNumber] = part
+	}
+	var parts []PartInfo
+	for _, part := range partsMap {
+		parts = append(parts, part)
+	}
+	sort.SliceStable(parts, func(i int, j int) bool {
+		return parts[i].PartNumber < parts[j].PartNumber
+	})
+	partsCount := 0
+	i := 0
+	if partNumberMarker != 0 {
+		// If the marker was set, skip the entries till the marker.
+		for _, part := range parts {
+			i++
+			if part.PartNumber == partNumberMarker {
+				break
+			}
+		}
+	}
+	for partsCount < maxParts && i < len(parts) {
+		result.Parts = append(result.Parts, parts[i])
+		i++
+		partsCount++
+	}
+
+	if i < len(parts) {
+		result.IsTruncated = true
+		if partsCount != 0 {
+			result.NextPartNumberMarker = result.Parts[partsCount-1].PartNumber
+		}
+	}
+	result.PartNumberMarker = partNumberMarker
 	return result, nil
 }
 
@@ -683,7 +826,7 @@ func (a *azureObjects) AbortMultipartUpload(bucket, object, uploadID string) (er
 }
 
 // CompleteMultipartUpload - Use Azure equivalent PutBlockList.
-func (a *azureObjects) CompleteMultipartUpload(bucket, object, uploadID string, uploadedParts []completePart) (objInfo ObjectInfo, err error) {
+func (a *azureObjects) CompleteMultipartUpload(bucket, object, uploadID string, uploadedParts []CompletePart) (objInfo ObjectInfo, err error) {
 	metadataObject := getAzureMetadataObjectName(object, uploadID)
 	if err = a.checkUploadIDExists(bucket, object, uploadID); err != nil {
 		return objInfo, err
