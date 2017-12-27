@@ -74,7 +74,7 @@ minio server /data
 |:---|:---|:---|
 |``domain``| _string_ | Enable virtual-host-style requests i.e http://bucket.mydomain.com/object|
 
-By default, Minio supports path-style requests which look like http://mydomain.com/bucket/object. MINIO_DOMAIN environmental varialble (or `domain` in config.json) can be used to enable virtual-host-style requests. If the request `Host` header matches with `(.+).mydomain.com` then the mattched pattern `$1` is used as bucket and the path is used as object. More information on path-style and virtual-host-style [here](http://docs.aws.amazon.com/AmazonS3/latest/dev/RESTAPI.html)
+By default, Minio supports path-style requests which look like http://mydomain.com/bucket/object. MINIO_DOMAIN environmental variable (or `domain` in config.json) can be used to enable virtual-host-style requests. If the request `Host` header matches with `(.+).mydomain.com` then the mattched pattern `$1` is used as bucket and the path is used as object. More information on path-style and virtual-host-style [here](http://docs.aws.amazon.com/AmazonS3/latest/dev/RESTAPI.html)
 
 Example:
 
@@ -82,16 +82,6 @@ Example:
 export MINIO_DOMAIN=mydomain.com
 minio server /data
 ```
-
-#### Logger
-|Field|Type|Description|
-|:---|:---|:---|
-|``logger ``| |Server logs errors and fatal messages via logger. You may enable one or more loggers at the same time.|
-|``logger.console``| |Send log messages to console.|
-|``logger.console.enable``| _bool_ | Enable or disable console logger. Default is set to _true_.|
-|``logger.file``| |Send log message to a file.|
-|``logger.file.enable``| _bool_ | Enable or disable file logger. Default is set to _false_.|
-|``logger.file.filename``| _string_ | Path and name of the log file. Example: _/var/log/minio.log_ |
 
 #### Notify
 |Field|Type|Description|
