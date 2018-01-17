@@ -38,8 +38,8 @@ func TestStorageInfoMsg(t *testing.T) {
 			Type             BackendType
 			OnlineDisks      int
 			OfflineDisks     int
-			standardSCParity int
-			rrSCParity       int
+			StandardSCParity int
+			RRSCParity       int
 		}{Erasure, 7, 1, 4, 5},
 	}
 
@@ -169,10 +169,10 @@ func TestGetStandardStorageClassInfoMsg(t *testing.T) {
 				Type             BackendType
 				OnlineDisks      int
 				OfflineDisks     int
-				standardSCParity int
-				rrSCParity       int
+				StandardSCParity int
+				RRSCParity       int
 			}{Erasure, 15, 1, 5, 3},
-		}, "Objects with Standard class can withstand [4] drive failure(s).\n"},
+		}, "Objects with " + standardStorageClass + " class can withstand [4] drive failure(s).\n"},
 		{"2", StorageInfo{
 			Total: 30 * humanize.GiByte,
 			Free:  3 * humanize.GiByte,
@@ -180,10 +180,10 @@ func TestGetStandardStorageClassInfoMsg(t *testing.T) {
 				Type             BackendType
 				OnlineDisks      int
 				OfflineDisks     int
-				standardSCParity int
-				rrSCParity       int
+				StandardSCParity int
+				RRSCParity       int
 			}{Erasure, 10, 0, 5, 3},
-		}, "Objects with Standard class can withstand [5] drive failure(s).\n"},
+		}, "Objects with " + standardStorageClass + " class can withstand [5] drive failure(s).\n"},
 		{"3", StorageInfo{
 			Total: 15 * humanize.GiByte,
 			Free:  2 * humanize.GiByte,
@@ -191,10 +191,10 @@ func TestGetStandardStorageClassInfoMsg(t *testing.T) {
 				Type             BackendType
 				OnlineDisks      int
 				OfflineDisks     int
-				standardSCParity int
-				rrSCParity       int
+				StandardSCParity int
+				RRSCParity       int
 			}{Erasure, 12, 3, 6, 2},
-		}, "Objects with Standard class can withstand [3] drive failure(s).\n"},
+		}, "Objects with " + standardStorageClass + " class can withstand [3] drive failure(s).\n"},
 	}
 	for _, tt := range tests {
 		if got := getStandardStorageClassInfoMsg(tt.args); got != tt.want {
@@ -216,10 +216,10 @@ func TestGetRRSStorageClassInfoMsg(t *testing.T) {
 				Type             BackendType
 				OnlineDisks      int
 				OfflineDisks     int
-				standardSCParity int
-				rrSCParity       int
+				StandardSCParity int
+				RRSCParity       int
 			}{Erasure, 15, 1, 5, 3},
-		}, "Objects with Reduced Redundancy class can withstand [2] drive failure(s).\n"},
+		}, "Objects with " + reducedRedundancyStorageClass + " class can withstand [2] drive failure(s).\n"},
 		{"2", StorageInfo{
 			Total: 30 * humanize.GiByte,
 			Free:  3 * humanize.GiByte,
@@ -227,10 +227,10 @@ func TestGetRRSStorageClassInfoMsg(t *testing.T) {
 				Type             BackendType
 				OnlineDisks      int
 				OfflineDisks     int
-				standardSCParity int
-				rrSCParity       int
+				StandardSCParity int
+				RRSCParity       int
 			}{Erasure, 16, 0, 5, 3},
-		}, "Objects with Reduced Redundancy class can withstand [3] drive failure(s).\n"},
+		}, "Objects with " + reducedRedundancyStorageClass + " class can withstand [3] drive failure(s).\n"},
 		{"3", StorageInfo{
 			Total: 15 * humanize.GiByte,
 			Free:  2 * humanize.GiByte,
@@ -238,10 +238,10 @@ func TestGetRRSStorageClassInfoMsg(t *testing.T) {
 				Type             BackendType
 				OnlineDisks      int
 				OfflineDisks     int
-				standardSCParity int
-				rrSCParity       int
+				StandardSCParity int
+				RRSCParity       int
 			}{Erasure, 12, 3, 6, 5},
-		}, "Objects with Reduced Redundancy class can withstand [2] drive failure(s).\n"},
+		}, "Objects with " + reducedRedundancyStorageClass + " class can withstand [2] drive failure(s).\n"},
 	}
 	for _, tt := range tests {
 		if got := getRRSStorageClassInfoMsg(tt.args); got != tt.want {
