@@ -38,11 +38,10 @@ func checkBucketAndObjectNames(bucket, object string) error {
 		return errors.Trace(BucketNameInvalid{Bucket: bucket})
 	}
 	// Verify if object is valid.
-	if !IsValidObjectName(object) {
-		// Objects with "/" are invalid, verify to return a different error.
-		if hasSuffix(object, slashSeparator) || hasPrefix(object, slashSeparator) {
-			return errors.Trace(ObjectNotFound{Bucket: bucket, Object: object})
-		}
+	if len(object) == 0 {
+		return errors.Trace(ObjectNameInvalid{Bucket: bucket, Object: object})
+	}
+	if !IsValidObjectPrefix(object) {
 		return errors.Trace(ObjectNameInvalid{Bucket: bucket, Object: object})
 	}
 	return nil
@@ -153,9 +152,6 @@ func checkPutObjectArgs(bucket, object string, obj ObjectLayer) error {
 
 // Checks whether bucket exists and returns appropriate error if not.
 func checkBucketExist(bucket string, obj ObjectLayer) error {
-	if !IsValidBucketName(bucket) {
-		return BucketNameInvalid{Bucket: bucket}
-	}
 	_, err := obj.GetBucketInfo(bucket)
 	if err != nil {
 		return errors.Cause(err)
