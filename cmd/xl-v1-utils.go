@@ -112,10 +112,11 @@ func diskCount(disks []StorageAPI) int {
 // NOTE: collisions are fine, we are not looking for uniqueness
 // in the slices returned.
 func hashOrder(key string, cardinality int) []int {
-	if cardinality < 0 {
-		// Returns an empty int slice for negative cardinality.
+	if cardinality <= 0 {
+		// Returns an empty int slice for cardinality < 0.
 		return nil
 	}
+
 	nums := make([]int, cardinality)
 	keyCrc := crc32.Checksum([]byte(key), crc32.IEEETable)
 
@@ -243,16 +244,18 @@ func xlMetaV1UnmarshalJSON(xlMetaBuf []byte) (xlMeta xlMetaV1, e error) {
 }
 
 // read xl.json from the given disk, parse and return xlV1MetaV1.Parts.
-func readXLMetaParts(disk StorageAPI, bucket string, object string) ([]objectPartInfo, error) {
+func readXLMetaParts(disk StorageAPI, bucket string, object string) ([]objectPartInfo, map[string]string, error) {
 	// Reads entire `xl.json`.
 	xlMetaBuf, err := disk.ReadAll(bucket, path.Join(object, xlMetaJSONFile))
 	if err != nil {
-		return nil, errors2.Trace(err)
+		return nil, nil, errors2.Trace(err)
 	}
+
 	// obtain xlMetaV1{}.Partsusing `github.com/tidwall/gjson`.
 	xlMetaParts := parseXLParts(xlMetaBuf)
+	xlMetaMap := parseXLMetaMap(xlMetaBuf)
 
-	return xlMetaParts, nil
+	return xlMetaParts, xlMetaMap, nil
 }
 
 // read xl.json from the given disk and parse xlV1Meta.Stat and xlV1Meta.Meta using gjson.

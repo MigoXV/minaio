@@ -28,6 +28,7 @@ import (
 
 	"github.com/gorilla/mux"
 	"github.com/minio/minio/pkg/auth"
+	"github.com/minio/minio/pkg/handlers"
 	"github.com/minio/minio/pkg/madmin"
 )
 
@@ -52,14 +53,15 @@ const (
 var (
 	// This struct literal represents the Admin API version that
 	// the server uses.
-	adminAPIVersionInfo = madmin.AdminAPIVersionInfo{"1"}
+	adminAPIVersionInfo = madmin.AdminAPIVersionInfo{
+		Version: "1",
+	}
 )
 
 // VersionHandler - GET /minio/admin/version
 // -----------
 // Returns Administration API version
 func (a adminAPIHandlers) VersionHandler(w http.ResponseWriter, r *http.Request) {
-
 	adminAPIErr := checkAdminRequestAuthType(r, globalServerConfig.GetRegion())
 	if adminAPIErr != ErrNone {
 		writeErrorResponse(w, adminAPIErr, r.URL)
@@ -471,17 +473,6 @@ func (a adminAPIHandlers) HealHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Helper function to fetch client address - we use the
-	// X-forwarded-for header if one is present.
-	getClientAddress := func() string {
-		addr := r.RemoteAddr
-		fwdFor := r.Header.Get("X-Forwarded-For")
-		if fwdFor == "" {
-			return addr
-		}
-		return fwdFor
-	}
-
 	type healResp struct {
 		respBytes []byte
 		errCode   APIErrorCode
@@ -529,7 +520,7 @@ func (a adminAPIHandlers) HealHandler(w http.ResponseWriter, r *http.Request) {
 
 	if clientToken == "" {
 		// Not a status request
-		nh := newHealSequence(bucket, objPrefix, getClientAddress(),
+		nh := newHealSequence(bucket, objPrefix, handlers.GetSourceIP(r),
 			numDisks, hs, forceStart)
 
 		respCh := make(chan healResp)
@@ -555,7 +546,6 @@ func (a adminAPIHandlers) HealHandler(w http.ResponseWriter, r *http.Request) {
 			writeSuccessResponseJSON(w, respBytes)
 		}
 	}
-	return
 }
 
 // GetConfigHandler - GET /minio/admin/v1/config
