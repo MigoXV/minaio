@@ -1752,7 +1752,7 @@ func migrateV21ToV22() error {
 	srvConfig := &serverConfigV22{
 		Notify: notifier{},
 	}
-	srvConfig.Version = serverConfigVersion
+	srvConfig.Version = "22"
 	srvConfig.Credential = cv21.Credential
 	srvConfig.Region = cv21.Region
 	if srvConfig.Region == "" {
@@ -1856,7 +1856,7 @@ func migrateV22ToV23() error {
 	srvConfig := &serverConfigV23{
 		Notify: notifier{},
 	}
-	srvConfig.Version = serverConfigVersion
+	srvConfig.Version = "23"
 	srvConfig.Credential = cv22.Credential
 	srvConfig.Region = cv22.Region
 	if srvConfig.Region == "" {
@@ -1933,6 +1933,10 @@ func migrateV22ToV23() error {
 
 	// Load domain config from existing config in the file.
 	srvConfig.Domain = cv22.Domain
+
+	// Load storage class config from existing storage class config in the file
+	srvConfig.StorageClass.RRS = cv22.StorageClass.RRS
+	srvConfig.StorageClass.Standard = cv22.StorageClass.Standard
 
 	// Init cache config.For future migration, Cache config needs to be copied over from previous version.
 	srvConfig.Cache.Drives = []string{}
