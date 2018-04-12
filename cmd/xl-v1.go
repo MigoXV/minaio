@@ -21,9 +21,9 @@ import (
 	"sort"
 	"time"
 
+	"github.com/minio/minio/cmd/logger"
 	"github.com/minio/minio/pkg/bpool"
 	"github.com/minio/minio/pkg/disk"
-	"github.com/minio/minio/pkg/errors"
 )
 
 // XL constants.
@@ -140,8 +140,8 @@ func getDisksInfo(disks []StorageAPI) (disksInfo []disk.Info, onlineDisks int, o
 		}
 		info, err := storageDisk.DiskInfo()
 		if err != nil {
-			errorIf(err, "Unable to fetch disk info for %#v", storageDisk)
-			if errors.IsErr(err, baseErrs...) {
+			logger.LogIf(context.Background(), err)
+			if IsErr(err, baseErrs...) {
 				offlineDisks++
 				continue
 			}

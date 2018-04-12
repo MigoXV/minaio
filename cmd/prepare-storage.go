@@ -17,31 +17,33 @@
 package cmd
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"time"
 
-	"github.com/minio/mc/pkg/console"
-	"github.com/minio/minio/pkg/errors"
+	"github.com/minio/minio/cmd/logger"
 )
 
 var printEndpointError = func() func(Endpoint, error) {
 	printOnce := make(map[Endpoint]map[string]bool)
 
 	return func(endpoint Endpoint, err error) {
+		reqInfo := (&logger.ReqInfo{}).AppendTags("endpoint", endpoint.Host)
+		ctx := logger.SetReqInfo(context.Background(), reqInfo)
 		m, ok := printOnce[endpoint]
 		if !ok {
 			m = make(map[string]bool)
 			m[err.Error()] = true
 			printOnce[endpoint] = m
-			errorIf(err, "%s: %s", endpoint, err)
+			logger.LogIf(ctx, err)
 			return
 		}
 		if m[err.Error()] {
 			return
 		}
 		m[err.Error()] = true
-		errorIf(err, "%s: %s", endpoint, err)
+		logger.LogIf(ctx, err)
 	}
 }()
 
@@ -138,16 +140,26 @@ func connectLoadInitFormats(firstDisk bool, endpoints EndpointList, setCount, dr
 	}
 
 	for i, sErr := range sErrs {
-		if _, ok := formatCriticalErrors[errors.Cause(sErr)]; ok {
+		if _, ok := formatCriticalErrors[sErr]; ok {
 			return nil, fmt.Errorf("Disk %s: %s", endpoints[i], sErr)
 		}
 	}
 
-	if shouldInitXLDisks(sErrs) {
-		if !firstDisk {
-			return nil, errNotFirstDisk
-		}
-		return initFormatXL(storageDisks, setCount, drivesPerSet)
+	// All disks report unformatted we should initialized everyone.
+	if shouldInitXLDisks(sErrs) && firstDisk {
+		return initFormatXL(context.Background(), storageDisks, setCount, drivesPerSet)
+	}
+
+	// Return error when quorum unformatted disks - indicating we are
+	// waiting for first server to be online.
+	if quorumUnformattedDisks(sErrs) && !firstDisk {
+		return nil, errNotFirstDisk
+	}
+
+	// Return error when quorum unformatted disks but waiting for rest
+	// of the servers to be online.
+	if quorumUnformattedDisks(sErrs) && firstDisk {
+		return nil, errFirstDiskWait
 	}
 
 	// Following function is added to fix a regressions which was introduced
@@ -178,7 +190,7 @@ func connectLoadInitFormats(firstDisk bool, endpoints EndpointList, setCount, dr
 }
 
 // Format disks before initialization of object layer.
-func waitForFormatXL(firstDisk bool, endpoints EndpointList, setCount, disksPerSet int) (format *formatXLV3, err error) {
+func waitForFormatXL(ctx context.Context, firstDisk bool, endpoints EndpointList, setCount, disksPerSet int) (format *formatXLV3, err error) {
 	if len(endpoints) == 0 || setCount == 0 || disksPerSet == 0 {
 		return nil, errInvalidArgument
 	}
@@ -215,11 +227,15 @@ func waitForFormatXL(firstDisk bool, endpoints EndpointList, setCount, disksPerS
 				switch err {
 				case errNotFirstDisk:
 					// Fresh setup, wait for first server to be up.
-					console.Println("Waiting for the first server to format the disks.")
+					logger.Info("Waiting for the first server to format the disks.")
+					continue
+				case errFirstDiskWait:
+					// Fresh setup, wait for other servers to come up.
+					logger.Info("Waiting for all other servers to be online to format the disks.")
 					continue
 				case errXLReadQuorum:
 					// no quorum available continue to wait for minimum number of servers.
-					console.Printf("Waiting for a minimum of %d disks to come online (elapsed %s)\n", len(endpoints)/2, getElapsedTime())
+					logger.Info("Waiting for a minimum of %d disks to come online (elapsed %s)\n", len(endpoints)/2, getElapsedTime())
 					continue
 				case errXLV3ThisEmpty:
 					// need to wait for this error to be healed, so continue.
