@@ -28,14 +28,13 @@ import (
 	"time"
 
 	"github.com/fatih/color"
-	"github.com/minio/mc/pkg/console"
+	c "github.com/minio/mc/pkg/console"
 )
 
 // global colors.
 var (
-	colorBold   = color.New(color.Bold).SprintFunc()
-	colorYellow = color.New(color.FgYellow).SprintfFunc()
-	colorRed    = color.New(color.FgRed).SprintfFunc()
+	colorBold = color.New(color.Bold).SprintFunc()
+	colorRed  = color.New(color.FgRed).SprintfFunc()
 )
 
 var trimStrings []string
@@ -377,7 +376,7 @@ func (i infoMsg) quiet(msg string, args ...interface{}) {
 }
 
 func (i infoMsg) pretty(msg string, args ...interface{}) {
-	console.Printf(msg, args...)
+	c.Printf(msg, args...)
 }
 
 // Info :
@@ -397,7 +396,7 @@ func (s startUpMsg) quiet(msg string, args ...interface{}) {
 }
 
 func (s startUpMsg) pretty(msg string, args ...interface{}) {
-	console.Printf(msg, args...)
+	c.Printf(msg, args...)
 }
 
 // StartupMessage :
