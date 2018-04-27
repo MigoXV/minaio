@@ -37,6 +37,9 @@ var (
 	colorRed  = color.New(color.FgRed).SprintfFunc()
 )
 
+// Disable disables all logging, false by default. (used for "go test")
+var Disable = false
+
 var trimStrings []string
 
 // Level type
@@ -79,6 +82,9 @@ type Console interface {
 }
 
 func consoleLog(console Console, msg string, args ...interface{}) {
+	if Disable {
+		return
+	}
 	if jsonFlag {
 		console.json(msg, args...)
 	} else if quiet {
@@ -221,6 +227,10 @@ func getTrace(traceLevel int) []string {
 
 // LogIf :
 func LogIf(ctx context.Context, err error) {
+	if Disable {
+		return
+	}
+
 	if err == nil {
 		return
 	}
@@ -314,7 +324,19 @@ func LogIf(ctx context.Context, err error) {
 	fmt.Println(output)
 }
 
+// CriticalIf :
+// Like LogIf with exit
+// It'll be called for fatal error conditions during run-time
+func CriticalIf(ctx context.Context, err error) {
+	if err != nil {
+		LogIf(ctx, err)
+		os.Exit(1)
+	}
+}
+
 // FatalIf :
+// Just fatal error message, no stack trace
+// It'll be called for input validation failures
 func FatalIf(err error, msg string, data ...interface{}) {
 	if err != nil {
 		if msg != "" {
