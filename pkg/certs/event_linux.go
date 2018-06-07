@@ -1,7 +1,7 @@
-// +build !windows
+// +build linux
 
 /*
- * Minio Cloud Storage, (C) 2016, 2017 Minio, Inc.
+ * Minio Cloud Storage, (C) 2018 Minio, Inc.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -16,10 +16,11 @@
  * limitations under the License.
  */
 
-package cmd
+package certs
 
-// isValidVolname verifies a volname name in accordance with object
-// layer requirements.
-func isValidVolname(volname string) bool {
-	return !(len(volname) < 3)
-}
+import "github.com/rjeczalik/notify"
+
+var (
+	// eventWrite contains the notify events that will cause a write
+	eventWrite = []notify.Event{notify.InCloseWrite}
+)

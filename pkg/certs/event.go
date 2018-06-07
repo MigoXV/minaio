@@ -1,5 +1,5 @@
 /*
- * Minio Cloud Storage, (C) 2016 Minio, Inc.
+ * Minio Cloud Storage, (C) 2018 Minio, Inc.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -14,25 +14,18 @@
  * limitations under the License.
  */
 
-package cmd
+package certs
 
-// Base login method name.  It should be used along with service name.
-const loginMethodName = ".Login"
+import (
+	"github.com/rjeczalik/notify"
+)
 
-// AuthRPCServer RPC server authenticates using JWT.
-type AuthRPCServer struct{}
-
-// Login - Handles JWT based RPC login.
-func (b AuthRPCServer) Login(args *LoginRPCArgs, reply *LoginRPCReply) error {
-	// Validate LoginRPCArgs
-	if err := args.IsValid(); err != nil {
-		return err
+// isWriteEvent checks if the event returned is a write event
+func isWriteEvent(event notify.Event) bool {
+	for _, ev := range eventWrite {
+		if event&ev != 0 {
+			return true
+		}
 	}
-
-	// Return an error if token is not valid.
-	if !isAuthTokenValid(args.AuthToken) {
-		return errAuthentication
-	}
-
-	return nil
+	return false
 }
