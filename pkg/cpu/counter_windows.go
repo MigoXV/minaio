@@ -1,5 +1,5 @@
 /*
- * Minio Cloud Storage, (C) 2018 Minio, Inc.
+ * Minio Cloud Storage, (C) 2019 Minio, Inc.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -14,16 +14,17 @@
  * limitations under the License.
  */
 
-package cmd
+package cpu
 
 import (
-	"testing"
+	"errors"
+	"time"
 )
 
-func TestLocalAdminClientSignalService(t *testing.T) {
-	testAdminCmdRunnerSignalService(t, &localAdminClient{})
+func newCounter() (counter, error) {
+	return counter{}, errors.New("cpu metrics not implemented for windows platform")
 }
 
-func TestLocalAdminClientServerInfo(t *testing.T) {
-	testAdminCmdRunnerServerInfo(t, &localAdminClient{})
+func (c counter) now() time.Time {
+	return time.Time{}
 }
