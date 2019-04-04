@@ -25,7 +25,7 @@ import (
 	"time"
 )
 
-// Test bufconn handles read timeout properly by reading two messages beyond deadline.
+// Test deadlineconn handles read timeout properly by reading two messages beyond deadline.
 func TestBuffConnReadTimeout(t *testing.T) {
 	l, err := net.Listen("tcp", "localhost:0")
 	if err != nil {
@@ -49,12 +49,12 @@ func TestBuffConnReadTimeout(t *testing.T) {
 			t.Errorf("failed to accept new connection. %v", terr)
 			return
 		}
-		bufconn := newBufConn(tcpConn, 1*time.Second, 1*time.Second, 4096, nil, nil)
-		defer bufconn.Close()
+		deadlineconn := newDeadlineConn(tcpConn, 1*time.Second, 1*time.Second, nil, nil)
+		defer deadlineconn.Close()
 
 		// Read a line
 		var b = make([]byte, 12)
-		_, terr = bufconn.Read(b)
+		_, terr = deadlineconn.Read(b)
 		if terr != nil {
 			t.Errorf("failed to read from client. %v", terr)
 			return
@@ -68,7 +68,7 @@ func TestBuffConnReadTimeout(t *testing.T) {
 		// Wait for more than read timeout to simulate processing.
 		time.Sleep(3 * time.Second)
 
-		_, terr = bufconn.Read(b)
+		_, terr = deadlineconn.Read(b)
 		if terr != nil {
 			t.Errorf("failed to read from client. %v", terr)
 			return
@@ -80,14 +80,11 @@ func TestBuffConnReadTimeout(t *testing.T) {
 		}
 
 		// Send a response.
-		_, terr = io.WriteString(bufconn, "messages received\n")
+		_, terr = io.WriteString(deadlineconn, "messages received\n")
 		if terr != nil {
 			t.Errorf("failed to write to client. %v", terr)
 			return
 		}
-
-		// Removes all deadlines if any.
-		bufconn.RemoveTimeout()
 	}()
 
 	c, err := net.Dial("tcp", serverAddr)
