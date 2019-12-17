@@ -19,6 +19,7 @@ package logger
 import (
 	"strings"
 
+	"github.com/minio/minio/cmd/config"
 	"github.com/minio/minio/pkg/env"
 )
 
@@ -29,8 +30,9 @@ type Console struct {
 
 // HTTP logger target
 type HTTP struct {
-	Enabled  bool   `json:"enabled"`
-	Endpoint string `json:"endpoint"`
+	Enabled   bool   `json:"enabled"`
+	Endpoint  string `json:"endpoint"`
+	AuthToken string `json:"authToken"`
 }
 
 // Config console and http logger targets
@@ -42,13 +44,46 @@ type Config struct {
 
 // HTTP endpoint logger
 const (
-	EnvLoggerHTTPEndpoint      = "MINIO_LOGGER_HTTP_ENDPOINT"
-	EnvAuditLoggerHTTPEndpoint = "MINIO_AUDIT_LOGGER_HTTP_ENDPOINT"
+	Endpoint  = "endpoint"
+	AuthToken = "auth_token"
+
+	EnvLoggerWebhookEndpoint  = "MINIO_LOGGER_WEBHOOK_ENDPOINT"
+	EnvLoggerWebhookAuthToken = "MINIO_LOGGER_WEBHOOK_AUTH_TOKEN"
+
+	EnvAuditWebhookEndpoint  = "MINIO_AUDIT_WEBHOOK_ENDPOINT"
+	EnvAuditWebhookAuthToken = "MINIO_AUDIT_WEBHOOK_AUTH_TOKEN"
 )
 
-// Default target name when no targets are found
-const (
-	defaultTarget = "_"
+// Default KVS for loggerHTTP and loggerAuditHTTP
+var (
+	DefaultKVS = config.KVS{
+		config.KV{
+			Key:   config.Enable,
+			Value: config.EnableOff,
+		},
+		config.KV{
+			Key:   Endpoint,
+			Value: "",
+		},
+		config.KV{
+			Key:   AuthToken,
+			Value: "",
+		},
+	}
+	DefaultAuditKVS = config.KVS{
+		config.KV{
+			Key:   config.Enable,
+			Value: config.EnableOff,
+		},
+		config.KV{
+			Key:   Endpoint,
+			Value: "",
+		},
+		config.KV{
+			Key:   AuthToken,
+			Value: "",
+		},
+	}
 )
 
 // NewConfig - initialize new logger config.
@@ -63,12 +98,12 @@ func NewConfig() Config {
 	}
 
 	// Create an example HTTP logger
-	cfg.HTTP[defaultTarget] = HTTP{
+	cfg.HTTP[config.Default] = HTTP{
 		Endpoint: "https://username:password@example.com/api",
 	}
 
 	// Create an example Audit logger
-	cfg.Audit[defaultTarget] = HTTP{
+	cfg.Audit[config.Default] = HTTP{
 		Endpoint: "https://username:password@example.com/api/audit",
 	}
 
@@ -76,33 +111,148 @@ func NewConfig() Config {
 }
 
 // LookupConfig - lookup logger config, override with ENVs if set.
-func LookupConfig(cfg Config) (Config, error) {
-	if cfg.HTTP == nil {
-		cfg.HTTP = make(map[string]HTTP)
-	}
-	if cfg.Audit == nil {
-		cfg.Audit = make(map[string]HTTP)
-	}
-	envs := env.List(EnvLoggerHTTPEndpoint)
+func LookupConfig(scfg config.Config) (Config, error) {
+	cfg := NewConfig()
+
+	envs := env.List(EnvLoggerWebhookEndpoint)
+	var loggerTargets []string
 	for _, k := range envs {
-		target := strings.TrimPrefix(k, EnvLoggerHTTPEndpoint+defaultTarget)
-		if target == EnvLoggerHTTPEndpoint {
-			target = defaultTarget
+		target := strings.TrimPrefix(k, EnvLoggerWebhookEndpoint+config.Default)
+		if target == EnvLoggerWebhookEndpoint {
+			target = config.Default
+		}
+		loggerTargets = append(loggerTargets, target)
+	}
+
+	var loggerAuditTargets []string
+	envs = env.List(EnvAuditWebhookEndpoint)
+	for _, k := range envs {
+		target := strings.TrimPrefix(k, EnvAuditWebhookEndpoint+config.Default)
+		if target == EnvAuditWebhookEndpoint {
+			target = config.Default
+		}
+		loggerAuditTargets = append(loggerAuditTargets, target)
+	}
+
+	// List legacy ENVs if any.
+	envs = env.List(EnvAuditLoggerHTTPEndpoint)
+	for _, k := range envs {
+		target := strings.TrimPrefix(k, EnvAuditLoggerHTTPEndpoint+config.Default)
+		if target == EnvAuditLoggerHTTPEndpoint {
+			target = config.Default
+		}
+		loggerAuditTargets = append(loggerAuditTargets, target)
+	}
+
+	for starget, kv := range scfg[config.LoggerWebhookSubSys] {
+		subSysTarget := config.LoggerWebhookSubSys
+		if starget != config.Default {
+			subSysTarget = config.LoggerWebhookSubSys + config.SubSystemSeparator + starget
+		}
+		if err := config.CheckValidKeys(subSysTarget, kv, DefaultKVS); err != nil {
+			return cfg, err
+		}
+
+		enabled, err := config.ParseBool(kv.Get(config.Enable))
+		if err != nil {
+			return cfg, err
+		}
+		if !enabled {
+			continue
+		}
+
+		endpointEnv := EnvLoggerWebhookEndpoint
+		if starget != config.Default {
+			endpointEnv = EnvLoggerWebhookEndpoint + config.Default + starget
+		}
+		authTokenEnv := EnvLoggerWebhookAuthToken
+		if starget != config.Default {
+			authTokenEnv = EnvLoggerWebhookAuthToken + config.Default + starget
+		}
+		cfg.HTTP[starget] = HTTP{
+			Enabled:   true,
+			Endpoint:  env.Get(endpointEnv, kv.Get(Endpoint)),
+			AuthToken: env.Get(authTokenEnv, kv.Get(AuthToken)),
+		}
+	}
+
+	for starget, kv := range scfg[config.AuditWebhookSubSys] {
+		subSysTarget := config.AuditWebhookSubSys
+		if starget != config.Default {
+			subSysTarget = config.AuditWebhookSubSys + config.SubSystemSeparator + starget
+		}
+		if err := config.CheckValidKeys(subSysTarget, kv, DefaultAuditKVS); err != nil {
+			return cfg, err
+		}
+
+		enabled, err := config.ParseBool(kv.Get(config.Enable))
+		if err != nil {
+			return cfg, err
+		}
+		if !enabled {
+			continue
+		}
+
+		endpointEnv := EnvAuditWebhookEndpoint
+		if starget != config.Default {
+			endpointEnv = EnvAuditWebhookEndpoint + config.Default + starget
+		}
+		legacyEndpointEnv := EnvAuditLoggerHTTPEndpoint
+		if starget != config.Default {
+			legacyEndpointEnv = EnvAuditLoggerHTTPEndpoint + config.Default + starget
+		}
+		endpoint := env.Get(legacyEndpointEnv, "")
+		if endpoint == "" {
+			endpoint = env.Get(endpointEnv, kv.Get(Endpoint))
+		}
+		authTokenEnv := EnvAuditWebhookAuthToken
+		if starget != config.Default {
+			authTokenEnv = EnvAuditWebhookAuthToken + config.Default + starget
+		}
+		cfg.Audit[starget] = HTTP{
+			Enabled:   true,
+			Endpoint:  endpoint,
+			AuthToken: env.Get(authTokenEnv, kv.Get(AuthToken)),
+		}
+	}
+
+	for _, target := range loggerTargets {
+		endpointEnv := EnvLoggerWebhookEndpoint
+		if target != config.Default {
+			endpointEnv = EnvLoggerWebhookEndpoint + config.Default + target
+		}
+		authTokenEnv := EnvLoggerWebhookAuthToken
+		if target != config.Default {
+			authTokenEnv = EnvLoggerWebhookAuthToken + config.Default + target
 		}
 		cfg.HTTP[target] = HTTP{
-			Enabled:  true,
-			Endpoint: env.Get(k, cfg.HTTP[target].Endpoint),
+			Enabled:   true,
+			Endpoint:  env.Get(endpointEnv, ""),
+			AuthToken: env.Get(authTokenEnv, ""),
 		}
 	}
-	aenvs := env.List(EnvAuditLoggerHTTPEndpoint)
-	for _, k := range aenvs {
-		target := strings.TrimPrefix(k, EnvAuditLoggerHTTPEndpoint+defaultTarget)
-		if target == EnvAuditLoggerHTTPEndpoint {
-			target = defaultTarget
+
+	for _, target := range loggerAuditTargets {
+		endpointEnv := EnvLoggerWebhookEndpoint
+		if target != config.Default {
+			endpointEnv = EnvLoggerWebhookEndpoint + config.Default + target
+		}
+		legacyEndpointEnv := EnvAuditLoggerHTTPEndpoint
+		if target != config.Default {
+			legacyEndpointEnv = EnvAuditLoggerHTTPEndpoint + config.Default + target
+		}
+		endpoint := env.Get(legacyEndpointEnv, "")
+		if endpoint == "" {
+			endpoint = env.Get(endpointEnv, "")
+		}
+		authTokenEnv := EnvLoggerWebhookAuthToken
+		if target != config.Default {
+			authTokenEnv = EnvLoggerWebhookAuthToken + config.Default + target
 		}
 		cfg.Audit[target] = HTTP{
-			Enabled:  true,
-			Endpoint: env.Get(k, cfg.Audit[target].Endpoint),
+			Enabled:   true,
+			Endpoint:  endpoint,
+			AuthToken: env.Get(authTokenEnv, ""),
 		}
 	}
 

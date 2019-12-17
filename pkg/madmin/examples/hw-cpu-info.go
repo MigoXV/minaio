@@ -20,8 +20,9 @@
 package main
 
 import (
-	"github.com/minio/minio/pkg/madmin"
 	"log"
+
+	"github.com/minio/minio/pkg/madmin"
 )
 
 func main() {

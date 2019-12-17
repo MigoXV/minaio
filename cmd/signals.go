@@ -49,13 +49,15 @@ func handleSignals() {
 		// Stop watching for any certificate changes.
 		globalTLSCerts.Stop()
 
-		err = globalHTTPServer.Shutdown()
-		logger.LogIf(context.Background(), err)
+		if httpServer := newHTTPServerFn(); httpServer != nil {
+			err = httpServer.Shutdown()
+			logger.LogIf(context.Background(), err)
+		}
 
 		// send signal to various go-routines that they need to quit.
 		close(GlobalServiceDoneCh)
 
-		if objAPI := newObjectLayerFn(); objAPI != nil {
+		if objAPI := newObjectLayerWithoutSafeModeFn(); objAPI != nil {
 			oerr = objAPI.Shutdown(context.Background())
 			logger.LogIf(context.Background(), oerr)
 		}
@@ -66,7 +68,7 @@ func handleSignals() {
 	for {
 		select {
 		case err := <-globalHTTPServerErrorCh:
-			if objAPI := newObjectLayerFn(); objAPI != nil {
+			if objAPI := newObjectLayerWithoutSafeModeFn(); objAPI != nil {
 				objAPI.Shutdown(context.Background())
 			}
 			if err != nil {

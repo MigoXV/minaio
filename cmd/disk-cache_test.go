@@ -28,7 +28,7 @@ import (
 
 // Initialize cache objects.
 func initCacheObjects(disk string, cacheMaxUse int) (*diskCache, error) {
-	return newdiskCache(disk, globalCacheExpiry, cacheMaxUse)
+	return newDiskCache(disk, 80, cacheMaxUse)
 }
 
 // inits diskCache struct for nDisks
@@ -77,12 +77,11 @@ func TestGetCachedLoc(t *testing.T) {
 		c := cacheObjects{cache: d}
 		bucketName := "testbucket"
 		objectName := "testobject"
-		ctx := context.Background()
 		// find cache drive where object would be hashed
 		index := c.hashIndex(bucketName, objectName)
 		// turn off drive by setting online status to false
 		c.cache[index].online = false
-		cfs, err := c.getCacheLoc(ctx, bucketName, objectName)
+		cfs, err := c.getCacheLoc(bucketName, objectName)
 		if n == 1 && err == errDiskNotFound {
 			continue
 		}
@@ -110,7 +109,7 @@ func TestGetCacheMaxUse(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		d, err := initDiskCaches(fsDirs, globalCacheMaxUse, t)
+		d, err := initDiskCaches(fsDirs, 80, t)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -118,12 +117,11 @@ func TestGetCacheMaxUse(t *testing.T) {
 
 		bucketName := "testbucket"
 		objectName := "testobject"
-		ctx := context.Background()
 		// find cache drive where object would be hashed
 		index := c.hashIndex(bucketName, objectName)
 		// turn off drive by setting online status to false
 		c.cache[index].online = false
-		cb, err := c.getCacheLoc(ctx, bucketName, objectName)
+		cb, err := c.getCacheLoc(bucketName, objectName)
 		if n == 1 && err == errDiskNotFound {
 			continue
 		}
@@ -214,7 +212,7 @@ func TestDiskCache(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	err = cache.Put(ctx, bucketName, objectName, hashReader, hashReader.Size(), ObjectOptions{UserDefined: httpMeta})
+	err = cache.Put(ctx, bucketName, objectName, hashReader, hashReader.Size(), nil, ObjectOptions{UserDefined: httpMeta})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -260,7 +258,7 @@ func TestDiskCacheMaxUse(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	d, err := initDiskCaches(fsDirs, globalCacheMaxUse, t)
+	d, err := initDiskCaches(fsDirs, 80, t)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -292,12 +290,12 @@ func TestDiskCacheMaxUse(t *testing.T) {
 		t.Fatal(err)
 	}
 	if !cache.diskAvailable(int64(size)) {
-		err = cache.Put(ctx, bucketName, objectName, hashReader, hashReader.Size(), ObjectOptions{UserDefined: httpMeta})
+		err = cache.Put(ctx, bucketName, objectName, hashReader, hashReader.Size(), nil, ObjectOptions{UserDefined: httpMeta})
 		if err != errDiskFull {
 			t.Fatal("Cache max-use limit violated.")
 		}
 	} else {
-		err = cache.Put(ctx, bucketName, objectName, hashReader, hashReader.Size(), ObjectOptions{UserDefined: httpMeta})
+		err = cache.Put(ctx, bucketName, objectName, hashReader, hashReader.Size(), nil, ObjectOptions{UserDefined: httpMeta})
 		if err != nil {
 			t.Fatal(err)
 		}

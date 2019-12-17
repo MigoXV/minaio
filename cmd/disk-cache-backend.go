@@ -21,14 +21,12 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
-	"encoding/json"
 	"fmt"
 	"io"
 	"io/ioutil"
 	"log"
 	"net/http"
 	"os"
-	"path"
 	"reflect"
 	"sync"
 	"time"
@@ -68,6 +66,20 @@ type cacheMeta struct {
 	Checksum CacheChecksumInfoV1 `json:"checksum,omitempty"`
 	// Metadata map for current object.
 	Meta map[string]string `json:"meta,omitempty"`
+	// Ranges maps cached range to associated filename.
+	Ranges map[string]string `json:"ranges,omitempty"`
+}
+
+// RangeInfo has the range, file and range length information for a cached range.
+type RangeInfo struct {
+	Range string
+	File  string
+	Size  int64
+}
+
+// Empty returns true if this is an empty struct
+func (r *RangeInfo) Empty() bool {
+	return r.Range == "" && r.File == "" && r.Size == 0
 }
 
 func (m *cacheMeta) ToObjectInfo(bucket, object string) (o ObjectInfo) {
@@ -109,9 +121,9 @@ func (m *cacheMeta) ToObjectInfo(bucket, object string) (o ObjectInfo) {
 
 // represents disk cache struct
 type diskCache struct {
-	dir             string // caching directory
-	maxDiskUsagePct int    // max usage in %
-	expiry          int    // cache expiry in days
+	dir      string // caching directory
+	quotaPct int    // max usage in %
+	expiry   int    // cache expiry in days
 	// mark false if drive is offline
 	online bool
 	// mutex to protect updates to online variable
@@ -122,21 +134,17 @@ type diskCache struct {
 }
 
 // Inits the disk cache dir if it is not initialized already.
-func newdiskCache(dir string, expiry int, maxDiskUsagePct int) (*diskCache, error) {
+func newDiskCache(dir string, expiry int, quotaPct int) (*diskCache, error) {
 	if err := os.MkdirAll(dir, 0777); err != nil {
-		return nil, fmt.Errorf("Unable to initialize '%s' dir, %s", dir, err)
-	}
-
-	if expiry == 0 {
-		expiry = globalCacheExpiry
+		return nil, fmt.Errorf("Unable to initialize '%s' dir, %w", dir, err)
 	}
 	cache := diskCache{
-		dir:             dir,
-		expiry:          expiry,
-		maxDiskUsagePct: maxDiskUsagePct,
-		purgeChan:       make(chan struct{}),
-		online:          true,
-		onlineMutex:     &sync.RWMutex{},
+		dir:         dir,
+		expiry:      expiry,
+		quotaPct:    quotaPct,
+		purgeChan:   make(chan struct{}),
+		online:      true,
+		onlineMutex: &sync.RWMutex{},
 		pool: sync.Pool{
 			New: func() interface{} {
 				b := directio.AlignedBlock(int(cacheBlkSize))
@@ -152,7 +160,7 @@ func newdiskCache(dir string, expiry int, maxDiskUsagePct int) (*diskCache, erro
 // Ex. for a 100GB disk, if maxUsage is configured as 70% then cacheMaxDiskUsagePct is 70G
 // hence disk usage is low if the disk usage is less than 56G (because 80% of 70G is 56G)
 func (c *diskCache) diskUsageLow() bool {
-	minUsage := c.maxDiskUsagePct * 80 / 100
+	minUsage := c.quotaPct * 80 / 100
 	di, err := disk.GetInfo(c.dir)
 	if err != nil {
 		reqInfo := (&logger.ReqInfo{}).AppendTags("cachePath", c.dir)
@@ -175,7 +183,7 @@ func (c *diskCache) diskUsageHigh() bool {
 		return true
 	}
 	usedPercent := (di.Total - di.Free) * 100 / di.Total
-	return int(usedPercent) > c.maxDiskUsagePct
+	return int(usedPercent) > c.quotaPct
 }
 
 // Returns if size space can be allocated without exceeding
@@ -189,11 +197,27 @@ func (c *diskCache) diskAvailable(size int64) bool {
 		return false
 	}
 	usedPercent := (di.Total - (di.Free - uint64(size))) * 100 / di.Total
-	return int(usedPercent) < c.maxDiskUsagePct
+	return int(usedPercent) < c.quotaPct
 }
 
 // Purge cache entries that were not accessed.
 func (c *diskCache) purge() {
+	// this function returns FileInfo for cached range files and cache data file.
+	fiStatFn := func(ranges map[string]string, dataFile, pathPrefix string) map[string]os.FileInfo {
+		fm := make(map[string]os.FileInfo)
+		fname := pathJoin(pathPrefix, cacheDataFile)
+		if fi, err := os.Stat(fname); err == nil {
+			fm[fname] = fi
+		}
+
+		for _, rngFile := range ranges {
+			fname = pathJoin(pathPrefix, rngFile)
+			if fi, err := os.Stat(fname); err == nil {
+				fm[fname] = fi
+			}
+		}
+		return fm
+	}
 	ctx := context.Background()
 	for {
 		olderThan := c.expiry
@@ -215,30 +239,28 @@ func (c *diskCache) purge() {
 				if obj.Name() == minioMetaBucket {
 					continue
 				}
-				// stat entry to get atime
-				var fi os.FileInfo
-				fi, err := os.Stat(pathJoin(c.dir, obj.Name(), cacheDataFile))
-				if err != nil {
-					continue
-				}
-
-				objInfo, err := c.statCache(ctx, pathJoin(c.dir, obj.Name()))
+				meta, _, err := c.statCachedMeta(pathJoin(c.dir, obj.Name()))
 				if err != nil {
 					// delete any partially filled cache entry left behind.
 					removeAll(pathJoin(c.dir, obj.Name()))
 					continue
 				}
+				// stat all cached file ranges and cacheDataFile.
+				fis := fiStatFn(meta.Ranges, cacheDataFile, pathJoin(c.dir, obj.Name()))
+				objInfo := meta.ToObjectInfo("", "")
 				cc := cacheControlOpts(objInfo)
 
-				if atime.Get(fi).Before(expiry) ||
-					cc.isStale(objInfo.ModTime) {
-					if err = removeAll(pathJoin(c.dir, obj.Name())); err != nil {
-						logger.LogIf(ctx, err)
-					}
-					deletedCount++
-					// break early if sufficient disk space reclaimed.
-					if !c.diskUsageLow() {
-						break
+				for fname, fi := range fis {
+					if atime.Get(fi).Before(expiry) ||
+						cc.isStale(objInfo.ModTime) {
+						if err = removeAll(fname); err != nil {
+							logger.LogIf(ctx, err)
+						}
+						deletedCount++
+						// break early if sufficient disk space reclaimed.
+						if !c.diskUsageLow() {
+							break
+						}
 					}
 				}
 			}
@@ -274,7 +296,7 @@ func (c *diskCache) IsOnline() bool {
 // Stat returns ObjectInfo from disk cache
 func (c *diskCache) Stat(ctx context.Context, bucket, object string) (oi ObjectInfo, err error) {
 	cacheObjPath := getCacheSHADir(c.dir, bucket, object)
-	oi, err = c.statCache(ctx, cacheObjPath)
+	oi, err = c.statCache(cacheObjPath)
 	if err != nil {
 		return
 	}
@@ -287,49 +309,118 @@ func (c *diskCache) Stat(ctx context.Context, bucket, object string) (oi ObjectI
 	return
 }
 
-// statCache is a convenience function for purge() to get ObjectInfo for cached object
-func (c *diskCache) statCache(ctx context.Context, cacheObjPath string) (oi ObjectInfo, e error) {
+// statCachedMeta returns metadata from cache - including ranges cached, partial to indicate
+// if partial object is cached.
+func (c *diskCache) statCachedMeta(cacheObjPath string) (meta *cacheMeta, partial bool, err error) {
 	// Stat the file to get file size.
-	metaPath := path.Join(cacheObjPath, cacheMetaJSONFile)
+	metaPath := pathJoin(cacheObjPath, cacheMetaJSONFile)
 	f, err := os.Open(metaPath)
 	if err != nil {
-		return oi, err
+		return meta, partial, err
 	}
 	defer f.Close()
-
-	meta := &cacheMeta{Version: cacheMetaVersion}
+	meta = &cacheMeta{Version: cacheMetaVersion}
 	if err := jsonLoad(f, meta); err != nil {
-		return oi, err
+		return meta, partial, err
 	}
+	// get metadata of part.1 if full file has been cached.
+	partial = true
 	fi, err := os.Stat(pathJoin(cacheObjPath, cacheDataFile))
+	if err == nil {
+		meta.Stat.ModTime = atime.Get(fi)
+		partial = false
+	}
+	return meta, partial, nil
+}
+
+// statRange returns ObjectInfo and RangeInfo from disk cache
+func (c *diskCache) statRange(ctx context.Context, bucket, object string, rs *HTTPRangeSpec) (oi ObjectInfo, rngInfo RangeInfo, err error) {
+	// Stat the file to get file size.
+	cacheObjPath := getCacheSHADir(c.dir, bucket, object)
+
+	if rs == nil {
+		oi, err = c.statCache(cacheObjPath)
+		return oi, rngInfo, err
+	}
+	meta, _, err := c.statCachedMeta(cacheObjPath)
+	if err != nil {
+		return oi, rngInfo, err
+	}
+
+	actualSize := uint64(meta.Stat.Size)
+	_, length, err := rs.GetOffsetLength(int64(actualSize))
+	if err != nil {
+		return oi, rngInfo, err
+	}
+
+	actualRngSize := uint64(length)
+	if globalCacheKMS != nil {
+		actualRngSize, _ = sio.EncryptedSize(uint64(length))
+	}
+
+	rng := rs.String(int64(actualSize))
+	rngFile, ok := meta.Ranges[rng]
+	if !ok {
+		return oi, rngInfo, ObjectNotFound{Bucket: bucket, Object: object}
+	}
+	rngInfo = RangeInfo{Range: rng, File: rngFile, Size: int64(actualRngSize)}
+
+	oi = meta.ToObjectInfo("", "")
+	oi.Bucket = bucket
+	oi.Name = object
+
+	if err = decryptCacheObjectETag(&oi); err != nil {
+		return oi, rngInfo, err
+	}
+	return
+}
+
+// statCache is a convenience function for purge() to get ObjectInfo for cached object
+func (c *diskCache) statCache(cacheObjPath string) (oi ObjectInfo, e error) {
+	// Stat the file to get file size.
+	meta, partial, err := c.statCachedMeta(cacheObjPath)
 	if err != nil {
 		return oi, err
 	}
-	meta.Stat.ModTime = atime.Get(fi)
+	if partial {
+		return oi, errFileNotFound
+	}
 	return meta.ToObjectInfo("", ""), nil
 }
 
 // saves object metadata to disk cache
-func (c *diskCache) saveMetadata(ctx context.Context, bucket, object string, meta map[string]string, actualSize int64) error {
+func (c *diskCache) saveMetadata(ctx context.Context, bucket, object string, meta map[string]string, actualSize int64, rs *HTTPRangeSpec, rsFileName string) error {
 	fileName := getCacheSHADir(c.dir, bucket, object)
 	metaPath := pathJoin(fileName, cacheMetaJSONFile)
 
-	f, err := os.Create(metaPath)
+	f, err := os.OpenFile(metaPath, os.O_RDWR|os.O_CREATE, 0666)
 	if err != nil {
 		return err
 	}
 	defer f.Close()
 
-	m := cacheMeta{Meta: meta, Version: cacheMetaVersion}
-	m.Stat.Size = actualSize
-	m.Stat.ModTime = UTCNow()
-	m.Checksum = CacheChecksumInfoV1{Algorithm: HighwayHash256S.String(), Blocksize: cacheBlkSize}
-	jsonData, err := json.Marshal(m)
-	if err != nil {
+	m := &cacheMeta{Version: cacheMetaVersion}
+	if err := jsonLoad(f, m); err != nil && err != io.EOF {
 		return err
 	}
-	_, err = f.Write(jsonData)
-	return err
+	if rs != nil {
+		if m.Ranges == nil {
+			m.Ranges = make(map[string]string)
+		}
+		m.Ranges[rs.String(actualSize)] = rsFileName
+	} else {
+		// this is necessary cleanup of range files if entire object is cached.
+		for _, f := range m.Ranges {
+			removeAll(pathJoin(fileName, f))
+		}
+		m.Ranges = nil
+	}
+	m.Stat.Size = actualSize
+	m.Stat.ModTime = UTCNow()
+	m.Meta = meta
+	m.Checksum = CacheChecksumInfoV1{Algorithm: HighwayHash256S.String(), Blocksize: cacheBlkSize}
+
+	return jsonSave(f, m)
 }
 
 // Backend metadata could have changed through server side copy - reset cache metadata if that is the case
@@ -338,14 +429,14 @@ func (c *diskCache) updateMetadataIfChanged(ctx context.Context, bucket, object 
 	bkMeta := make(map[string]string)
 	cacheMeta := make(map[string]string)
 	for k, v := range bkObjectInfo.UserDefined {
-		if hasPrefix(k, ReservedMetadataPrefix) {
+		if HasPrefix(k, ReservedMetadataPrefix) {
 			// Do not need to send any internal metadata
 			continue
 		}
 		bkMeta[http.CanonicalHeaderKey(k)] = v
 	}
 	for k, v := range cacheObjInfo.UserDefined {
-		if hasPrefix(k, ReservedMetadataPrefix) {
+		if HasPrefix(k, ReservedMetadataPrefix) {
 			// Do not need to send any internal metadata
 			continue
 		}
@@ -355,25 +446,21 @@ func (c *diskCache) updateMetadataIfChanged(ctx context.Context, bucket, object 
 		bkObjectInfo.ETag != cacheObjInfo.ETag ||
 		bkObjectInfo.ContentType != cacheObjInfo.ContentType ||
 		bkObjectInfo.Expires != cacheObjInfo.Expires {
-		return c.saveMetadata(ctx, bucket, object, getMetadata(bkObjectInfo), bkObjectInfo.Size)
+		return c.saveMetadata(ctx, bucket, object, getMetadata(bkObjectInfo), bkObjectInfo.Size, nil, "")
 	}
 	return nil
 }
 
 func getCacheSHADir(dir, bucket, object string) string {
-	return path.Join(dir, getSHA256Hash([]byte(path.Join(bucket, object))))
+	return pathJoin(dir, getSHA256Hash([]byte(pathJoin(bucket, object))))
 }
 
 // Cache data to disk with bitrot checksum added for each block of 1MB
-func (c *diskCache) bitrotWriteToCache(ctx context.Context, cachePath string, reader io.Reader, size uint64) (int64, error) {
+func (c *diskCache) bitrotWriteToCache(cachePath, fileName string, reader io.Reader, size uint64) (int64, error) {
 	if err := os.MkdirAll(cachePath, 0777); err != nil {
 		return 0, err
 	}
-	bufSize := uint64(readSizeV1)
-	if size > 0 && bufSize > size {
-		bufSize = size
-	}
-	filePath := path.Join(cachePath, cacheDataFile)
+	filePath := pathJoin(cachePath, fileName)
 
 	if filePath == "" || reader == nil {
 		return 0, errInvalidArgument
@@ -442,7 +529,7 @@ func newCacheEncryptMetadata(bucket, object string, metadata map[string]string) 
 	if globalCacheKMS == nil {
 		return nil, errKMSNotConfigured
 	}
-	key, encKey, err := globalCacheKMS.GenerateKey(globalCacheKMS.KeyID(), crypto.Context{bucket: path.Join(bucket, object)})
+	key, encKey, err := globalCacheKMS.GenerateKey(globalCacheKMS.KeyID(), crypto.Context{bucket: pathJoin(bucket, object)})
 	if err != nil {
 		return nil, err
 	}
@@ -459,13 +546,16 @@ func newCacheEncryptMetadata(bucket, object string, metadata map[string]string) 
 }
 
 // Caches the object to disk
-func (c *diskCache) Put(ctx context.Context, bucket, object string, data io.Reader, size int64, opts ObjectOptions) error {
+func (c *diskCache) Put(ctx context.Context, bucket, object string, data io.Reader, size int64, rs *HTTPRangeSpec, opts ObjectOptions) error {
 	if c.diskUsageHigh() {
 		select {
 		case c.purgeChan <- struct{}{}:
 		default:
 		}
 		return errDiskFull
+	}
+	if rs != nil {
+		return c.putRange(ctx, bucket, object, data, size, rs, opts)
 	}
 	if !c.diskAvailable(size) {
 		return errDiskFull
@@ -474,11 +564,6 @@ func (c *diskCache) Put(ctx context.Context, bucket, object string, data io.Read
 	if err := os.MkdirAll(cachePath, 0777); err != nil {
 		return err
 	}
-	bufSize := int64(readSizeV1)
-	if size > 0 && bufSize > size {
-		bufSize = size
-	}
-
 	var metadata = make(map[string]string)
 	for k, v := range opts.UserDefined {
 		metadata[k] = v
@@ -493,7 +578,7 @@ func (c *diskCache) Put(ctx context.Context, bucket, object string, data io.Read
 		}
 		actualSize, _ = sio.EncryptedSize(uint64(size))
 	}
-	n, err := c.bitrotWriteToCache(ctx, cachePath, reader, actualSize)
+	n, err := c.bitrotWriteToCache(cachePath, cacheDataFile, reader, actualSize)
 	if IsErr(err, baseErrs...) {
 		c.setOnline(false)
 	}
@@ -505,7 +590,53 @@ func (c *diskCache) Put(ctx context.Context, bucket, object string, data io.Read
 		removeAll(cachePath)
 		return IncompleteBody{}
 	}
-	return c.saveMetadata(ctx, bucket, object, metadata, n)
+	return c.saveMetadata(ctx, bucket, object, metadata, n, nil, "")
+}
+
+// Caches the range to disk
+func (c *diskCache) putRange(ctx context.Context, bucket, object string, data io.Reader, size int64, rs *HTTPRangeSpec, opts ObjectOptions) error {
+	rlen, err := rs.GetLength(size)
+	if err != nil {
+		return err
+	}
+	if !c.diskAvailable(rlen) {
+		return errDiskFull
+	}
+	cachePath := getCacheSHADir(c.dir, bucket, object)
+	if err := os.MkdirAll(cachePath, 0777); err != nil {
+		return err
+	}
+	var metadata = make(map[string]string)
+	for k, v := range opts.UserDefined {
+		metadata[k] = v
+	}
+	var reader = data
+	var actualSize = uint64(rlen)
+	// objSize is the actual size of object (with encryption overhead if any)
+	var objSize = uint64(size)
+	if globalCacheKMS != nil {
+		reader, err = newCacheEncryptReader(data, bucket, object, metadata)
+		if err != nil {
+			return err
+		}
+		actualSize, _ = sio.EncryptedSize(uint64(rlen))
+		objSize, _ = sio.EncryptedSize(uint64(size))
+
+	}
+	cacheFile := MustGetUUID()
+	n, err := c.bitrotWriteToCache(cachePath, cacheFile, reader, actualSize)
+	if IsErr(err, baseErrs...) {
+		c.setOnline(false)
+	}
+	if err != nil {
+		removeAll(cachePath)
+		return err
+	}
+	if actualSize != uint64(n) {
+		removeAll(cachePath)
+		return IncompleteBody{}
+	}
+	return c.saveMetadata(ctx, bucket, object, metadata, int64(objSize), rs, cacheFile)
 }
 
 // checks streaming bitrot checksum of cached object before returning data
@@ -592,8 +723,9 @@ func (c *diskCache) bitrotReadFromCache(ctx context.Context, filePath string, of
 		if _, err := io.Copy(writer, bytes.NewReader((*bufp)[blockOffset:blockOffset+blockLength])); err != nil {
 			if err != io.ErrClosedPipe {
 				logger.LogIf(ctx, err)
+				return err
 			}
-			return err
+			eof = true
 		}
 		if eof {
 			break
@@ -607,14 +739,23 @@ func (c *diskCache) bitrotReadFromCache(ctx context.Context, filePath string, of
 func (c *diskCache) Get(ctx context.Context, bucket, object string, rs *HTTPRangeSpec, h http.Header, opts ObjectOptions) (gr *GetObjectReader, err error) {
 	var objInfo ObjectInfo
 	cacheObjPath := getCacheSHADir(c.dir, bucket, object)
+	var rngInfo RangeInfo
 
-	if objInfo, err = c.Stat(ctx, bucket, object); err != nil {
+	if objInfo, rngInfo, err = c.statRange(ctx, bucket, object, rs); err != nil {
 		return nil, toObjectErr(err, bucket, object)
 	}
-
+	cacheFile := cacheDataFile
+	objSize := objInfo.Size
+	if !rngInfo.Empty() {
+		// for cached ranges, need to pass actual range file size to GetObjectReader
+		// and clear out range spec
+		cacheFile = rngInfo.File
+		objInfo.Size = rngInfo.Size
+		rs = nil
+	}
 	var nsUnlocker = func() {}
 	// For a directory, we need to send an reader that returns no bytes.
-	if hasSuffix(object, SlashSeparator) {
+	if HasSuffix(object, SlashSeparator) {
 		// The lock taken above is released when
 		// objReader.Close() is called by the caller.
 		return NewGetObjectReaderFromReader(bytes.NewBuffer(nil), objInfo, opts.CheckCopyPrecondFn, nsUnlocker)
@@ -624,8 +765,7 @@ func (c *diskCache) Get(ctx context.Context, bucket, object string, rs *HTTPRang
 	if nErr != nil {
 		return nil, nErr
 	}
-
-	filePath := path.Join(cacheObjPath, cacheDataFile)
+	filePath := pathJoin(cacheObjPath, cacheFile)
 	pr, pw := io.Pipe()
 	go func() {
 		err := c.bitrotReadFromCache(ctx, filePath, off, length, pw)
@@ -637,7 +777,20 @@ func (c *diskCache) Get(ctx context.Context, bucket, object string, rs *HTTPRang
 	// Cleanup function to cause the go routine above to exit, in
 	// case of incomplete read.
 	pipeCloser := func() { pr.Close() }
-	return fn(pr, h, opts.CheckCopyPrecondFn, pipeCloser)
+
+	gr, gerr := fn(pr, h, opts.CheckCopyPrecondFn, pipeCloser)
+	if gerr != nil {
+		return gr, gerr
+	}
+	if globalCacheKMS != nil {
+		// clean up internal SSE cache metadata
+		delete(gr.ObjInfo.UserDefined, crypto.SSEHeader)
+	}
+	if !rngInfo.Empty() {
+		// overlay Size with actual object size and not the range size
+		gr.ObjInfo.Size = objSize
+	}
+	return gr, nil
 
 }
 
