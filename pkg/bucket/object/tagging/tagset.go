@@ -1,5 +1,5 @@
 /*
- * MinIO Cloud Storage, (C) 2019 MinIO, Inc.
+ * MinIO Cloud Storage, (C) 2020 MinIO, Inc.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -14,19 +14,28 @@
  * limitations under the License.
  */
 
-package lifecycle
+package tagging
 
-import "encoding/xml"
+import (
+	"encoding/xml"
+)
 
-// Filter - a filter for a lifecycle configuration Rule.
-type Filter struct {
-	XMLName xml.Name `xml:"Filter"`
-	And     And      `xml:"And,omitempty"`
-	Prefix  string   `xml:"Prefix"`
-	Tag     Tag      `xml:"Tag,omitempty"`
+// TagSet - Set of tags under Tagging
+type TagSet struct {
+	XMLName xml.Name `xml:"TagSet"`
+	Tags    []Tag    `xml:"Tag"`
 }
 
-// Validate - validates the filter element
-func (f Filter) Validate() error {
-	return nil
+// ContainsDuplicateTag - returns true if duplicate keys are present in TagSet
+func (t TagSet) ContainsDuplicateTag() bool {
+	x := make(map[string]struct{}, len(t.Tags))
+
+	for _, t := range t.Tags {
+		if _, has := x[t.Key]; has {
+			return true
+		}
+		x[t.Key] = struct{}{}
+	}
+
+	return false
 }

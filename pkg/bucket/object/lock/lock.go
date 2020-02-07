@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-package objectlock
+package lock
 
 import (
 	"context"
@@ -292,7 +292,7 @@ func ParseObjectLockConfig(reader io.Reader) (*Config, error) {
 	return &config, nil
 }
 
-// NewObjectLockConfig returns a initialized objectlock.Config struct
+// NewObjectLockConfig returns a initialized lock.Config struct
 func NewObjectLockConfig() *Config {
 	return &Config{
 		ObjectLockEnabled: "Enabled",
@@ -440,7 +440,7 @@ func GetObjectRetentionMeta(meta map[string]string) ObjectRetention {
 			retainTill = RetentionDate{t.UTC()}
 		}
 	}
-	return ObjectRetention{Mode: mode, RetainUntilDate: retainTill}
+	return ObjectRetention{XMLNS: "http://s3.amazonaws.com/doc/2006-03-01/", Mode: mode, RetainUntilDate: retainTill}
 }
 
 // GetObjectLegalHoldMeta constructs ObjectLegalHold from metadata
@@ -448,7 +448,7 @@ func GetObjectLegalHoldMeta(meta map[string]string) ObjectLegalHold {
 
 	holdStr, ok := meta[strings.ToLower(xhttp.AmzObjectLockLegalHold)]
 	if ok {
-		return ObjectLegalHold{Status: parseLegalHoldStatus(holdStr)}
+		return ObjectLegalHold{XMLNS: "http://s3.amazonaws.com/doc/2006-03-01/", Status: parseLegalHoldStatus(holdStr)}
 	}
 	return ObjectLegalHold{}
 }
@@ -483,6 +483,9 @@ func ParseObjectLegalHold(reader io.Reader) (hold *ObjectLegalHold, err error) {
 
 	if hold.Status != ON && hold.Status != OFF {
 		return nil, ErrMalformedXML
+	}
+	if hold.XMLNS == "" {
+		hold.XMLNS = "http://s3.amazonaws.com/doc/2006-03-01/"
 	}
 	return
 }
