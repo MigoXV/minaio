@@ -89,9 +89,6 @@ func (r RedisArgs) Validate() error {
 			return errors.New("queueDir path should be absolute")
 		}
 	}
-	if r.QueueLimit > 10000 {
-		return errors.New("queueLimit should not exceed 10000")
-	}
 
 	return nil
 }
@@ -129,6 +126,11 @@ type RedisTarget struct {
 // ID - returns target ID.
 func (target *RedisTarget) ID() event.TargetID {
 	return target.id
+}
+
+// HasQueueStore - Checks if the queueStore has been configured for the target
+func (target *RedisTarget) HasQueueStore() bool {
+	return target.store != nil
 }
 
 // IsActive - Return true if target is up and active

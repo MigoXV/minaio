@@ -70,9 +70,6 @@ func (w WebhookArgs) Validate() error {
 			return errors.New("queueDir path should be absolute")
 		}
 	}
-	if w.QueueLimit > maxLimit {
-		return errors.New("queueLimit should not exceed 10000")
-	}
 	return nil
 }
 
@@ -88,6 +85,11 @@ type WebhookTarget struct {
 // ID - returns target ID.
 func (target WebhookTarget) ID() event.TargetID {
 	return target.id
+}
+
+// HasQueueStore - Checks if the queueStore has been configured for the target
+func (target *WebhookTarget) HasQueueStore() bool {
+	return target.store != nil
 }
 
 // IsActive - Return true if target is up and active
