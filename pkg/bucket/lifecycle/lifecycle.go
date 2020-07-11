@@ -33,11 +33,15 @@ var (
 // actions that will be implemented later.
 type Action int
 
+//go:generate stringer -type Action $GOFILE
+
 const (
 	// NoneAction means no action required after evaluting lifecycle rules
 	NoneAction Action = iota
 	// DeleteAction means the object needs to be removed after evaluting lifecycle rules
 	DeleteAction
+	// DeleteVersionAction deletes a particular version
+	DeleteVersionAction
 )
 
 // Lifecycle - Configuration for bucket lifecycle.
@@ -46,9 +50,44 @@ type Lifecycle struct {
 	Rules   []Rule   `xml:"Rule"`
 }
 
-// IsEmpty - returns whether policy is empty or not.
-func (lc Lifecycle) IsEmpty() bool {
-	return len(lc.Rules) == 0
+// HasActiveRules - returns whether policy has active rules for.
+// Optionally a prefix can be supplied.
+// If recursive is specified the function will also return true if any level below the
+// prefix has active rules. If no prefix is specified recursive is effectively true.
+func (lc Lifecycle) HasActiveRules(prefix string, recursive bool) bool {
+	if len(lc.Rules) == 0 {
+		return false
+	}
+	for _, rule := range lc.Rules {
+		if rule.Status == Disabled {
+			continue
+		}
+		if len(prefix) > 0 && len(rule.Filter.Prefix) > 0 {
+			// incoming prefix must be in rule prefix
+			if !recursive && !strings.HasPrefix(prefix, rule.Filter.Prefix) {
+				continue
+			}
+			// If recursive, we can skip this rule if it doesn't match the tested prefix.
+			if recursive && !strings.HasPrefix(rule.Filter.Prefix, prefix) {
+				continue
+			}
+		}
+
+		if rule.NoncurrentVersionExpiration.NoncurrentDays > 0 {
+			return true
+		}
+		if rule.NoncurrentVersionTransition.NoncurrentDays > 0 {
+			return true
+		}
+		if rule.Expiration.IsNull() {
+			continue
+		}
+		if !rule.Expiration.IsDateNull() && rule.Expiration.Date.After(time.Now()) {
+			continue
+		}
+		return true
+	}
+	return false
 }
 
 // ParseLifecycleConfig - parses data in given reader to Lifecycle.
@@ -95,8 +134,8 @@ func (lc Lifecycle) Validate() error {
 
 // FilterActionableRules returns the rules actions that need to be executed
 // after evaluating prefix/tag filtering
-func (lc Lifecycle) FilterActionableRules(objName, objTags string) []Rule {
-	if objName == "" {
+func (lc Lifecycle) FilterActionableRules(obj ObjectOpts) []Rule {
+	if obj.Name == "" {
 		return nil
 	}
 	var rules []Rule
@@ -104,30 +143,86 @@ func (lc Lifecycle) FilterActionableRules(objName, objTags string) []Rule {
 		if rule.Status == Disabled {
 			continue
 		}
-		if !strings.HasPrefix(objName, rule.Prefix()) {
+		if !strings.HasPrefix(obj.Name, rule.Prefix()) {
 			continue
 		}
-		tags := strings.Split(objTags, "&")
-		if rule.Filter.TestTags(tags) {
+		// Indicates whether MinIO will remove a delete marker with no
+		// noncurrent versions. If set to true, the delete marker will
+		// be expired; if set to false the policy takes no action. This
+		// cannot be specified with Days or Date in a Lifecycle
+		// Expiration Policy.
+		if rule.Expiration.DeleteMarker {
+			rules = append(rules, rule)
+			continue
+		}
+		// The NoncurrentVersionExpiration action requests MinIO to expire
+		// noncurrent versions of objects 100 days after the objects become
+		// noncurrent.
+		if !rule.NoncurrentVersionExpiration.IsDaysNull() {
+			rules = append(rules, rule)
+			continue
+		}
+		if rule.Filter.TestTags(strings.Split(obj.UserTags, "&")) {
 			rules = append(rules, rule)
 		}
 	}
 	return rules
 }
 
+// ObjectOpts provides information to deduce the lifecycle actions
+// which can be triggered on the resultant object.
+type ObjectOpts struct {
+	Name         string
+	UserTags     string
+	ModTime      time.Time
+	VersionID    string
+	IsLatest     bool
+	DeleteMarker bool
+	NumVersions  int
+}
+
 // ComputeAction returns the action to perform by evaluating all lifecycle rules
 // against the object name and its modification time.
-func (lc Lifecycle) ComputeAction(objName, objTags string, modTime time.Time) (action Action) {
-	action = NoneAction
-	if modTime.IsZero() {
-		return
+func (lc Lifecycle) ComputeAction(obj ObjectOpts) Action {
+	var action = NoneAction
+	if obj.ModTime.IsZero() {
+		return action
 	}
 
-	_, expiryTime := lc.PredictExpiryTime(objName, modTime, objTags)
-	if !expiryTime.IsZero() && time.Now().After(expiryTime) {
-		return DeleteAction
+	for _, rule := range lc.FilterActionableRules(obj) {
+		if obj.DeleteMarker && obj.NumVersions == 1 && bool(rule.Expiration.DeleteMarker) {
+			// Indicates whether MinIO will remove a delete marker with no noncurrent versions.
+			// Only latest marker is removed. If set to true, the delete marker will be expired;
+			// if set to false the policy takes no action. This cannot be specified with Days or
+			// Date in a Lifecycle Expiration Policy.
+			return DeleteVersionAction
+		}
+
+		if !rule.NoncurrentVersionExpiration.IsDaysNull() {
+			if obj.VersionID != "" && !obj.IsLatest {
+				// Non current versions should be deleted.
+				if time.Now().After(expectedExpiryTime(obj.ModTime, rule.NoncurrentVersionExpiration.NoncurrentDays)) {
+					return DeleteVersionAction
+				}
+			}
+		}
+
+		// All other expiration only applies to latest versions
+		// (except if this is a delete marker)
+		if obj.IsLatest && !obj.DeleteMarker {
+			switch {
+			case !rule.Expiration.IsDateNull():
+				if time.Now().UTC().After(rule.Expiration.Date.Time) {
+					action = DeleteAction
+				}
+			case !rule.Expiration.IsDaysNull():
+				if time.Now().UTC().After(expectedExpiryTime(obj.ModTime, rule.Expiration.Days)) {
+					action = DeleteAction
+				}
+			}
+		}
 	}
-	return
+	return action
 }
 
 // expectedExpiryTime calculates the expiry date/time based on a object modtime.
@@ -142,13 +237,22 @@ func expectedExpiryTime(modTime time.Time, days ExpirationDays) time.Time {
 
 // PredictExpiryTime returns the expiry date/time of a given object
 // after evaluting the current lifecycle document.
-func (lc Lifecycle) PredictExpiryTime(objName string, modTime time.Time, objTags string) (string, time.Time) {
+func (lc Lifecycle) PredictExpiryTime(obj ObjectOpts) (string, time.Time) {
+	if obj.DeleteMarker {
+		// We don't need to send any x-amz-expiration for delete marker.
+		return "", time.Time{}
+	}
+
 	var finalExpiryDate time.Time
 	var finalExpiryRuleID string
 
 	// Iterate over all actionable rules and find the earliest
 	// expiration date and its associated rule ID.
-	for _, rule := range lc.FilterActionableRules(objName, objTags) {
+	for _, rule := range lc.FilterActionableRules(obj) {
+		if !rule.NoncurrentVersionExpiration.IsDaysNull() && !obj.IsLatest && obj.VersionID != "" {
+			return rule.ID, expectedExpiryTime(time.Now(), ExpirationDays(rule.NoncurrentVersionExpiration.NoncurrentDays))
+		}
+
 		if !rule.Expiration.IsDateNull() {
 			if finalExpiryDate.IsZero() || finalExpiryDate.After(rule.Expiration.Date.Time) {
 				finalExpiryRuleID = rule.ID
@@ -156,7 +260,7 @@ func (lc Lifecycle) PredictExpiryTime(objName string, modTime time.Time, objTags
 			}
 		}
 		if !rule.Expiration.IsDaysNull() {
-			expectedExpiry := expectedExpiryTime(modTime, rule.Expiration.Days)
+			expectedExpiry := expectedExpiryTime(obj.ModTime, rule.Expiration.Days)
 			if finalExpiryDate.IsZero() || finalExpiryDate.After(expectedExpiry) {
 				finalExpiryRuleID = rule.ID
 				finalExpiryDate = expectedExpiry

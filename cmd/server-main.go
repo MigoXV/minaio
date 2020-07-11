@@ -116,9 +116,9 @@ func serverHandleCmdArgs(ctx *cli.Context) {
 	globalMinioHost, globalMinioPort = mustSplitHostPort(globalMinioAddr)
 	endpoints := strings.Fields(env.Get(config.EnvEndpoints, ""))
 	if len(endpoints) > 0 {
-		globalEndpoints, globalXLSetDriveCount, setupType, err = createServerEndpoints(globalCLIContext.Addr, endpoints...)
+		globalEndpoints, globalErasureSetDriveCount, setupType, err = createServerEndpoints(globalCLIContext.Addr, endpoints...)
 	} else {
-		globalEndpoints, globalXLSetDriveCount, setupType, err = createServerEndpoints(globalCLIContext.Addr, ctx.Args()...)
+		globalEndpoints, globalErasureSetDriveCount, setupType, err = createServerEndpoints(globalCLIContext.Addr, ctx.Args()...)
 	}
 	logger.FatalIf(err, "Invalid command line arguments")
 
@@ -128,10 +128,10 @@ func serverHandleCmdArgs(ctx *cli.Context) {
 	// To avoid this error situation we check for port availability.
 	logger.FatalIf(checkPortAvailability(globalMinioHost, globalMinioPort), "Unable to start the server")
 
-	globalIsXL = (setupType == XLSetupType)
-	globalIsDistXL = (setupType == DistXLSetupType)
-	if globalIsDistXL {
-		globalIsXL = true
+	globalIsErasure = (setupType == ErasureSetupType)
+	globalIsDistErasure = (setupType == DistErasureSetupType)
+	if globalIsDistErasure {
+		globalIsErasure = true
 	}
 }
 
@@ -167,6 +167,9 @@ func newAllSubsystems() {
 
 	// Create new bucket quota subsystem
 	globalBucketQuotaSys = NewBucketQuotaSys()
+
+	// Create new bucket versioning subsystem
+	globalBucketVersioningSys = NewBucketVersioningSys()
 }
 
 func initSafeMode(ctx context.Context, newObject ObjectLayer) (err error) {
@@ -204,6 +207,12 @@ func initSafeMode(ctx context.Context, newObject ObjectLayer) (err error) {
 		}
 	}(txnLk)
 
+	// Enable healing to heal drives if possible
+	if globalIsErasure {
+		initBackgroundHealing(ctx, newObject)
+		initLocalDisksAutoHeal(ctx, newObject)
+	}
+
 	// ****  WARNING ****
 	// Migrating to encrypted backend should happen before initialization of any
 	// sub-systems, make sure that we do not move the above codeblock elsewhere.
@@ -219,25 +228,25 @@ func initSafeMode(ctx context.Context, newObject ObjectLayer) (err error) {
 	for range retry.NewTimer(retryCtx) {
 		// let one of the server acquire the lock, if not let them timeout.
 		// which shall be retried again by this loop.
-		if err = txnLk.GetLock(newDynamicTimeout(1*time.Second, 10*time.Second)); err != nil {
+		if err = txnLk.GetLock(newDynamicTimeout(1*time.Second, 3*time.Second)); err != nil {
 			logger.Info("Waiting for all MinIO sub-systems to be initialized.. trying to acquire lock")
 			continue
 		}
 
 		// These messages only meant primarily for distributed setup, so only log during distributed setup.
-		if globalIsDistXL {
+		if globalIsDistErasure {
 			logger.Info("Waiting for all MinIO sub-systems to be initialized.. lock acquired")
 		}
 
 		// Migrate all backend configs to encrypted backend configs, optionally
 		// handles rotating keys for encryption, if there is any retriable failure
 		// that shall be retried if there is an error.
-		if err = handleEncryptedConfigBackend(newObject, true); err == nil {
+		if err = handleEncryptedConfigBackend(newObject); err == nil {
 			// Upon success migrating the config, initialize all sub-systems
 			// if all sub-systems initialized successfully return right away
 			if err = initAllSubsystems(retryCtx, newObject); err == nil {
 				// All successful return.
-				if globalIsDistXL {
+				if globalIsDistErasure {
 					// These messages only meant primarily for distributed setup, so only log during distributed setup.
 					logger.Info("All MinIO sub-systems initialized successfully")
 				}
@@ -278,7 +287,7 @@ func initAllSubsystems(ctx context.Context, newObject ObjectLayer) (err error) {
 	// you want to add extra context to your error. This
 	// ensures top level retry works accordingly.
 	var buckets []BucketInfo
-	if globalIsDistXL || globalIsXL {
+	if globalIsDistErasure || globalIsErasure {
 		// List buckets to heal, and be re-used for loading configs.
 		buckets, err = newObject.ListBucketsHeal(ctx)
 		if err != nil {
@@ -289,7 +298,7 @@ func initAllSubsystems(ctx context.Context, newObject ObjectLayer) (err error) {
 		wquorum := &InsufficientWriteQuorum{}
 		rquorum := &InsufficientReadQuorum{}
 		for _, bucket := range buckets {
-			if err = newObject.MakeBucketWithLocation(ctx, bucket.Name, "", false); err != nil {
+			if err = newObject.MakeBucketWithLocation(ctx, bucket.Name, BucketOptions{}); err != nil {
 				if errors.As(err, &wquorum) || errors.As(err, &rquorum) {
 					// Return the error upwards for the caller to retry.
 					return fmt.Errorf("Unable to heal bucket: %w", err)
@@ -339,19 +348,18 @@ func startBackgroundOps(ctx context.Context, objAPI ObjectLayer) {
 	for {
 		err := locker.GetLock(leaderLockTimeout)
 		if err != nil {
-			time.Sleep(leaderTick)
+			time.Sleep(leaderLockTimeoutSleepInterval)
 			continue
 		}
 		break
 		// No unlock for "leader" lock.
 	}
 
-	if globalIsXL {
+	if globalIsErasure {
 		initGlobalHeal(ctx, objAPI)
 	}
 
-	initDataUsageStats(ctx, objAPI)
-	initDailyLifecycle(ctx, objAPI)
+	initDataCrawler(ctx, objAPI)
 	initQuotaEnforcement(ctx, objAPI)
 }
 
@@ -388,6 +396,9 @@ func serverMain(ctx *cli.Context) {
 	globalRootCAs, err = config.GetRootCAs(globalCertsCADir.Get())
 	logger.FatalIf(err, "Failed to read root CAs (%v)", err)
 
+	globalProxyEndpoints, err = GetProxyEndpoints(globalEndpoints)
+	logger.FatalIf(err, "Invalid command line arguments")
+
 	globalMinioEndpoint = func() string {
 		host := globalMinioHost
 		if host == "" {
@@ -397,7 +408,7 @@ func serverMain(ctx *cli.Context) {
 	}()
 
 	// Is distributed setup, error out if no certificates are found for HTTPS endpoints.
-	if globalIsDistXL {
+	if globalIsDistErasure {
 		if globalEndpoints.HTTPS() && !globalIsSSL {
 			logger.Fatal(config.ErrNoCertsAndHTTPSEndpoints(nil), "Unable to start the server")
 		}
@@ -411,7 +422,7 @@ func serverMain(ctx *cli.Context) {
 		checkUpdate(getMinioMode())
 	}
 
-	if !globalActiveCred.IsValid() && globalIsDistXL {
+	if !globalActiveCred.IsValid() && globalIsDistErasure {
 		logger.Fatal(config.ErrEnvCredentialsMissingDistributed(nil),
 			"Unable to initialize the server in distributed mode")
 	}
@@ -419,10 +430,10 @@ func serverMain(ctx *cli.Context) {
 	// Set system resources to maximum.
 	setMaxResources()
 
-	if globalIsXL {
-		// Init global heal state
-		globalAllHealState = initHealState()
-		globalBackgroundHealState = initHealState()
+	if globalIsErasure {
+		// New global heal state
+		globalAllHealState = newHealState()
+		globalBackgroundHealState = newHealState()
 	}
 
 	// Configure server.
@@ -468,14 +479,14 @@ func serverMain(ctx *cli.Context) {
 	globalHTTPServer = httpServer
 	globalObjLayerMutex.Unlock()
 
-	if globalIsDistXL && globalEndpoints.FirstLocal() {
+	if globalIsDistErasure && globalEndpoints.FirstLocal() {
 		for {
 			// Additionally in distributed setup, validate the setup and configuration.
-			err := verifyServerSystemConfig(globalEndpoints)
+			err := verifyServerSystemConfig(GlobalContext, globalEndpoints)
 			if err == nil {
 				break
 			}
-			logger.LogIf(GlobalContext, err, "Unable to initialize distributed setup")
+			logger.LogIf(GlobalContext, err, "Unable to initialize distributed setup, retrying.. after 5 seconds")
 			select {
 			case <-GlobalContext.Done():
 				return
@@ -501,12 +512,6 @@ func serverMain(ctx *cli.Context) {
 	globalObjLayerMutex.Unlock()
 
 	newAllSubsystems()
-
-	// Enable healing to heal drives if possible
-	if globalIsXL {
-		initBackgroundHealing(GlobalContext, newObject)
-		initLocalDisksAutoHeal(GlobalContext, newObject)
-	}
 
 	go startBackgroundOps(GlobalContext, newObject)
 
@@ -550,5 +555,5 @@ func newObjectLayer(ctx context.Context, endpointZones EndpointZones) (newObject
 		return NewFSObjectLayer(endpointZones[0].Endpoints[0].Path)
 	}
 
-	return newXLZones(ctx, endpointZones)
+	return newErasureZones(ctx, endpointZones)
 }
