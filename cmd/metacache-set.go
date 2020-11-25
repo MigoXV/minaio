@@ -21,6 +21,7 @@ import (
 	"context"
 	"encoding/gob"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"strconv"
@@ -371,6 +372,7 @@ func (r *metacacheReader) filter(o listPathOptions) (entries metaCacheEntriesSor
 func (er *erasureObjects) streamMetadataParts(ctx context.Context, o listPathOptions) (entries metaCacheEntriesSorted, err error) {
 	retries := 0
 	rpc := globalNotificationSys.restClientFromHash(o.Bucket)
+
 	for {
 		select {
 		case <-ctx.Done():
@@ -423,14 +425,11 @@ func (er *erasureObjects) streamMetadataParts(ctx context.Context, o listPathOpt
 				return entries, fmt.Errorf("reading first part metadata: %w", err)
 			}
 		}
-		if fi.Deleted {
-			return entries, errFileNotFound
-		}
 
 		partN, err := o.findFirstPart(fi)
-		switch err {
-		case nil:
-		case io.ErrUnexpectedEOF:
+		switch {
+		case err == nil:
+		case errors.Is(err, io.ErrUnexpectedEOF):
 			if retries == 10 {
 				err := o.checkMetacacheState(ctx, rpc)
 				if err != nil {
@@ -441,7 +440,7 @@ func (er *erasureObjects) streamMetadataParts(ctx context.Context, o listPathOpt
 			retries++
 			time.Sleep(retryDelay)
 			continue
-		case io.EOF:
+		case errors.Is(err, io.EOF):
 			return entries, io.EOF
 		}
 
@@ -495,9 +494,6 @@ func (er *erasureObjects) streamMetadataParts(ctx context.Context, o listPathOpt
 						return entries, io.EOF
 					}
 				}
-				if fi.Deleted {
-					return entries, io.ErrUnexpectedEOF
-				}
 			}
 			buf.Reset()
 			err := er.getObjectWithFileInfo(ctx, minioMetaBucket, o.objectPath(partN), 0, fi.Size, &buf, fi, metaArr, onlineDisks)
@@ -526,29 +522,29 @@ func (er *erasureObjects) streamMetadataParts(ctx context.Context, o listPathOpt
 				entries.truncate(o.Limit)
 				return entries, nil
 			}
-			switch err {
-			case io.EOF:
-				// We finished at the end of the block.
-				// And should not expect any more results.
-				bi, err := getMetacacheBlockInfo(fi, partN)
-				logger.LogIf(ctx, err)
-				if err != nil || bi.EOS {
-					// We are done and there are no more parts.
-					return entries, io.EOF
-				}
-				if bi.endedPrefix(o.Prefix) {
-					// Nothing more for prefix.
-					return entries, io.EOF
-				}
-				partN++
-				retries = 0
-			case nil:
+			if err == nil {
 				// We stopped within the listing, we are done for now...
 				return entries, nil
-			default:
+			}
+			if !errors.Is(err, io.EOF) {
 				logger.LogIf(ctx, err)
 				return entries, err
 			}
+
+			// We finished at the end of the block.
+			// And should not expect any more results.
+			bi, err := getMetacacheBlockInfo(fi, partN)
+			logger.LogIf(ctx, err)
+			if err != nil || bi.EOS {
+				// We are done and there are no more parts.
+				return entries, io.EOF
+			}
+			if bi.endedPrefix(o.Prefix) {
+				// Nothing more for prefix.
+				return entries, io.EOF
+			}
+			partN++
+			retries = 0
 		}
 	}
 }
@@ -559,14 +555,24 @@ func (er *erasureObjects) listPath(ctx context.Context, o listPathOptions) (entr
 	if debugPrint {
 		console.Printf("listPath with options: %#v\n", o)
 	}
+
 	// See if we have the listing stored.
 	if !o.Create && !o.singleObject {
 		entries, err := er.streamMetadataParts(ctx, o)
-		switch err {
-		case nil, io.EOF, context.Canceled, context.DeadlineExceeded:
-			return entries, err
+		if IsErr(err, []error{
+			nil,
+			context.Canceled,
+			context.DeadlineExceeded,
+		}...) {
+			// Expected good errors we don't need to return error.
+			return entries, nil
 		}
-		logger.LogIf(ctx, err)
+
+		if !errors.Is(err, io.EOF) { // io.EOF is expected and should be returned but no need to log it.
+			// Log an return errors on unexpected errors.
+			logger.LogIf(ctx, err)
+		}
+
 		return entries, err
 	}
 
@@ -587,7 +593,7 @@ func (er *erasureObjects) listPath(ctx context.Context, o listPathOptions) (entr
 		if debugPrint {
 			console.Println("listPath returning:", entries.len(), "err:", err)
 		}
-		if err != nil && err != io.EOF {
+		if err != nil && !errors.Is(err, io.EOF) {
 			go func(err string) {
 				metaMu.Lock()
 				if meta.status != scanStateError {
