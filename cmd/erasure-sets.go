@@ -388,12 +388,13 @@ func newErasureSets(ctx context.Context, endpoints Endpoints, storageDisks []Sto
 
 		// Initialize erasure objects for a given set.
 		s.sets[i] = &erasureObjects{
-			getDisks:     s.GetDisks(i),
-			getLockers:   s.GetLockers(i),
-			getEndpoints: s.GetEndpoints(i),
-			nsMutex:      mutex,
-			bp:           bp,
-			mrfOpCh:      make(chan partialOperation, 10000),
+			setDriveCount: setDriveCount,
+			getDisks:      s.GetDisks(i),
+			getLockers:    s.GetLockers(i),
+			getEndpoints:  s.GetEndpoints(i),
+			nsMutex:       mutex,
+			bp:            bp,
+			mrfOpCh:       make(chan partialOperation, 10000),
 		}
 
 		go s.sets[i].cleanupStaleUploads(ctx,
@@ -528,6 +529,31 @@ func (s *erasureSets) Shutdown(ctx context.Context) error {
 	default:
 		close(s.disksConnectEvent)
 	}
+	return nil
+}
+
+// MakeMultipleBuckets - make many buckets at once.
+func (s *erasureSets) MakeMultipleBuckets(ctx context.Context, buckets ...string) error {
+	g := errgroup.WithNErrs(len(s.sets))
+
+	// Create buckets in parallel across all sets.
+	for index := range s.sets {
+		index := index
+		g.Go(func() error {
+			return s.sets[index].MakeMultipleBuckets(ctx, buckets...)
+		}, index)
+	}
+
+	errs := g.Wait()
+
+	// Return the first encountered error
+	for _, err := range errs {
+		if err != nil {
+			return err
+		}
+	}
+
+	// Success.
 	return nil
 }
 
