@@ -72,6 +72,7 @@ const (
 type MetricName string
 
 const (
+	total         MetricName = "total"
 	errorsTotal   MetricName = "error_total"
 	healTotal     MetricName = "heal_total"
 	hitsTotal     MetricName = "hits_total"
@@ -85,7 +86,6 @@ const (
 	openTotal     MetricName = "open_total"
 	readTotal     MetricName = "read_total"
 	writeTotal    MetricName = "write_total"
-	total         MetricName = "total"
 
 	failedBytes   MetricName = "failed_bytes"
 	freeBytes     MetricName = "free_bytes"
@@ -254,7 +254,7 @@ func getNodeDiskFreeBytesMD() MetricDescription {
 		Type:      gaugeMetric,
 	}
 }
-func getClusterDiskOfflineTotalMD() MetricDescription {
+func getClusterDisksOfflineTotalMD() MetricDescription {
 	return MetricDescription{
 		Namespace: clusterMetricNamespace,
 		Subsystem: diskSubsystem,
@@ -264,12 +264,22 @@ func getClusterDiskOfflineTotalMD() MetricDescription {
 	}
 }
 
-func getClusterDiskOnlineTotalMD() MetricDescription {
+func getClusterDisksOnlineTotalMD() MetricDescription {
 	return MetricDescription{
 		Namespace: clusterMetricNamespace,
 		Subsystem: diskSubsystem,
 		Name:      onlineTotal,
 		Help:      "Total disks online.",
+		Type:      gaugeMetric,
+	}
+}
+
+func getClusterDisksTotalMD() MetricDescription {
+	return MetricDescription{
+		Namespace: clusterMetricNamespace,
+		Subsystem: diskSubsystem,
+		Name:      total,
+		Help:      "Total disks.",
 		Type:      gaugeMetric,
 	}
 }
@@ -346,6 +356,16 @@ func getBucketObjectDistributionMD() MetricDescription {
 		Type:      histogramMetric,
 	}
 }
+func getInternodeFailedRequests() MetricDescription {
+	return MetricDescription{
+		Namespace: interNodeMetricNamespace,
+		Subsystem: trafficSubsystem,
+		Name:      errorsTotal,
+		Help:      "Total number of failed internode calls.",
+		Type:      counterMetric,
+	}
+}
+
 func getInterNodeSentBytesMD() MetricDescription {
 	return MetricDescription{
 		Namespace: interNodeMetricNamespace,
@@ -982,6 +1002,10 @@ func getNetworkMetrics() MetricsGroup {
 	return MetricsGroup{
 		Metrics: []Metric{},
 		initialize: func(ctx context.Context, metrics *MetricsGroup) {
+			metrics.Metrics = append(metrics.Metrics, Metric{
+				Description: getInternodeFailedRequests(),
+				Value:       float64(loadAndResetRPCNetworkErrsCounter()),
+			})
 			connStats := globalConnStats.toServerConnStats()
 			metrics.Metrics = append(metrics.Metrics, Metric{
 				Description: getInterNodeSentBytesMD(),
@@ -1009,7 +1033,7 @@ func getBucketUsageMetrics() MetricsGroup {
 		initialize: func(ctx context.Context, metrics *MetricsGroup) {
 			objLayer := newObjectLayerFn()
 			// Service not initialized yet
-			if objLayer == nil || globalIsGateway {
+			if objLayer == nil {
 				return
 			}
 
@@ -1017,7 +1041,7 @@ func getBucketUsageMetrics() MetricsGroup {
 				return
 			}
 
-			dataUsageInfo, err := loadDataUsageFromBackend(GlobalContext, objLayer)
+			dataUsageInfo, err := loadDataUsageFromBackend(ctx, objLayer)
 			if err != nil {
 				return
 			}
@@ -1026,8 +1050,8 @@ func getBucketUsageMetrics() MetricsGroup {
 			if dataUsageInfo.LastUpdate.IsZero() {
 				return
 			}
-			for bucket, usage := range dataUsageInfo.BucketsUsage {
 
+			for bucket, usage := range dataUsageInfo.BucketsUsage {
 				metrics.Metrics = append(metrics.Metrics, Metric{
 					Description:    getBucketUsageTotalBytesMD(),
 					Value:          float64(usage.Size),
@@ -1078,9 +1102,18 @@ func getLocalStorageMetrics() MetricsGroup {
 	return MetricsGroup{
 		Metrics: []Metric{},
 		initialize: func(ctx context.Context, metrics *MetricsGroup) {
-			disks := getLocalDisks(globalEndpoints)
-			for _, disk := range disks {
+			objLayer := newObjectLayerFn()
+			// Service not initialized yet
+			if objLayer == nil {
+				return
+			}
 
+			if globalIsGateway {
+				return
+			}
+
+			storageInfo, _ := objLayer.LocalStorageInfo(ctx)
+			for _, disk := range storageInfo.Disks {
 				metrics.Metrics = append(metrics.Metrics, Metric{
 					Description:    getNodeDiskUsedBytesMD(),
 					Value:          float64(disk.UsedSpace),
@@ -1106,17 +1139,20 @@ func getClusterStorageMetrics() MetricsGroup {
 	return MetricsGroup{
 		Metrics: []Metric{},
 		initialize: func(ctx context.Context, metrics *MetricsGroup) {
-
 			objLayer := newObjectLayerFn()
 			// Service not initialized yet
 			if objLayer == nil {
 				return
 			}
 
+			if globalIsGateway {
+				return
+			}
+
 			// Fetch disk space info, ignore errors
-			storageInfo, _ := objLayer.StorageInfo(GlobalContext)
+			storageInfo, _ := objLayer.StorageInfo(ctx)
 			onlineDisks, offlineDisks := getOnlineOfflineDisksStats(storageInfo.Disks)
-			totalDisks := offlineDisks.Merge(onlineDisks)
+			totalDisks := onlineDisks.Merge(offlineDisks)
 
 			metrics.Metrics = append(metrics.Metrics, Metric{
 				Description: getClusterCapacityTotalBytesMD(),
@@ -1128,24 +1164,28 @@ func getClusterStorageMetrics() MetricsGroup {
 				Value:       float64(GetTotalCapacityFree(storageInfo.Disks)),
 			})
 
-			s, _ := objLayer.StorageInfo(GlobalContext)
 			metrics.Metrics = append(metrics.Metrics, Metric{
 				Description: getClusterCapacityUsageBytesMD(),
-				Value:       GetTotalUsableCapacity(storageInfo.Disks, s),
+				Value:       GetTotalUsableCapacity(storageInfo.Disks, storageInfo),
 			})
 
 			metrics.Metrics = append(metrics.Metrics, Metric{
 				Description: getClusterCapacityUsageFreeBytesMD(),
-				Value:       GetTotalUsableCapacityFree(storageInfo.Disks, s),
+				Value:       GetTotalUsableCapacityFree(storageInfo.Disks, storageInfo),
 			})
 
 			metrics.Metrics = append(metrics.Metrics, Metric{
-				Description: getClusterDiskOfflineTotalMD(),
+				Description: getClusterDisksOfflineTotalMD(),
 				Value:       float64(offlineDisks.Sum()),
 			})
 
 			metrics.Metrics = append(metrics.Metrics, Metric{
-				Description: getClusterDiskOnlineTotalMD(),
+				Description: getClusterDisksOnlineTotalMD(),
+				Value:       float64(onlineDisks.Sum()),
+			})
+
+			metrics.Metrics = append(metrics.Metrics, Metric{
+				Description: getClusterDisksTotalMD(),
 				Value:       float64(totalDisks.Sum()),
 			})
 		},
