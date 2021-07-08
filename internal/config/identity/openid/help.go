@@ -31,6 +31,11 @@ var (
 			Key:         ClientID,
 			Description: `unique public identifier for apps e.g. "292085223830.apps.googleusercontent.com"`,
 			Type:        "string",
+		},
+		config.HelpKV{
+			Key:         ClientSecret,
+			Description: `secret for the unique public identifier for apps e.g.`,
+			Type:        "string",
 			Optional:    true,
 		},
 		config.HelpKV{
@@ -42,6 +47,12 @@ var (
 		config.HelpKV{
 			Key:         ClaimPrefix,
 			Description: `JWT claim namespace prefix e.g. "customer1/"`,
+			Optional:    true,
+			Type:        "string",
+		},
+		config.HelpKV{
+			Key:         RedirectURI,
+			Description: `Configure custom redirect_uri for OpenID login flow callback`,
 			Optional:    true,
 			Type:        "string",
 		},
