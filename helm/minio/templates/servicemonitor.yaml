@@ -18,8 +18,10 @@ spec:
   endpoints:
     {{- if .Values.tls.enabled }}
     - port: https
+      scheme: https
     {{ else }}
     - port: http
+      scheme: http
     {{- end }}
       path: /minio/v2/metrics/cluster
       {{- if .Values.metrics.serviceMonitor.interval }}
@@ -40,5 +42,5 @@ spec:
     matchLabels:
       app: {{ include "minio.name" . }}
       release: {{ .Release.Name }}
-      monitoring: true
+      monitoring: "true"
 {{- end }}
