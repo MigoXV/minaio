@@ -1454,6 +1454,13 @@ func (s *xlStorage) ReadFileStream(ctx context.Context, volume, path string, off
 		return nil, errIsNotRegular
 	}
 
+	if st.Size() < offset+length {
+		// Expected size cannot be satisfied for
+		// requested offset and length
+		file.Close()
+		return nil, errFileCorrupt
+	}
+
 	alignment := offset%xioutil.DirectioAlignSize == 0
 	if !alignment {
 		if err = disk.DisableDirectIO(file); err != nil {
@@ -2037,7 +2044,9 @@ func (s *xlStorage) RenameData(ctx context.Context, srcVolume, srcPath string, f
 				}
 				s.deleteFile(dstVolumeDir, dstDataPath, false)
 
-				logger.LogIf(ctx, err)
+				if err != errFileNotFound {
+					logger.LogIf(ctx, err)
+				}
 				return osErrToFileErr(err)
 			}
 		}
@@ -2050,7 +2059,9 @@ func (s *xlStorage) RenameData(ctx context.Context, srcVolume, srcPath string, f
 			}
 			s.deleteFile(dstVolumeDir, dstFilePath, false)
 
-			logger.LogIf(ctx, err)
+			if err != errFileNotFound {
+				logger.LogIf(ctx, err)
+			}
 			return osErrToFileErr(err)
 		}
 
@@ -2259,7 +2270,7 @@ func (s *xlStorage) StatInfoFile(ctx context.Context, volume, path string, glob 
 		if os.PathSeparator != '/' {
 			name = strings.Replace(name, string(os.PathSeparator), "/", -1)
 		}
-		stat = append(stat, StatInfo{ModTime: st.ModTime(), Size: st.Size(), Name: name, Dir: st.IsDir()})
+		stat = append(stat, StatInfo{ModTime: st.ModTime(), Size: st.Size(), Name: name, Dir: st.IsDir(), Mode: uint32(st.Mode())})
 	}
 	return stat, nil
 }
