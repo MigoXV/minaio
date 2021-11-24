@@ -148,11 +148,15 @@ func (e *metaCacheEntry) isLatestDeletemarker() bool {
 	if !isXL2V1Format(e.metadata) {
 		return false
 	}
+	if meta, _ := isIndexedMetaV2(e.metadata); meta != nil {
+		return meta.IsLatestDeleteMarker()
+	}
+	// Fall back...
 	var xlMeta xlMetaV2
-	if err := xlMeta.Load(e.metadata); err != nil || len(xlMeta.Versions) == 0 {
+	if err := xlMeta.Load(e.metadata); err != nil || len(xlMeta.versions) == 0 {
 		return true
 	}
-	return xlMeta.Versions[len(xlMeta.Versions)-1].Type == DeleteType
+	return xlMeta.versions[0].header.Type == DeleteType
 }
 
 // fileInfo returns the decoded metadata.
@@ -258,7 +262,7 @@ func (m metaCacheEntries) resolve(r *metadataResolutionParams) (selected *metaCa
 			e *metaCacheEntry
 		}, 0, len(m))
 	}
-	r.candidates = r.candidates[0:]
+	r.candidates = r.candidates[:0]
 	for i := range m {
 		entry := &m[i]
 		if entry.name == "" {
@@ -620,11 +624,9 @@ func mergeEntryChannels(ctx context.Context, in []chan metaCacheEntry, out chan<
 					}
 					best = other
 					bestIdx = otherIdx
-				} else {
+				} else if err := selectFrom(otherIdx); err != nil {
 					// Keep best, replace "other"
-					if err := selectFrom(otherIdx); err != nil {
-						return err
-					}
+					return err
 				}
 				continue
 			}
@@ -636,10 +638,8 @@ func mergeEntryChannels(ctx context.Context, in []chan metaCacheEntry, out chan<
 		if best.name > last {
 			out <- *best
 			last = best.name
-		} else {
-			if serverDebugLog {
-				console.Debugln("mergeEntryChannels: discarding duplicate", best.name, "<=", last)
-			}
+		} else if serverDebugLog {
+			console.Debugln("mergeEntryChannels: discarding duplicate", best.name, "<=", last)
 		}
 		// Replace entry we just sent.
 		if err := selectFrom(bestIdx); err != nil {
