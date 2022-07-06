@@ -90,7 +90,7 @@ func newErasureSingle(ctx context.Context, storageDisk StorageAPI, format *forma
 		format:                format,
 		nsMutex:               newNSLock(false),
 		bp:                    bp,
-		deletedCleanupSleeper: newDynamicSleeper(10, 2*time.Second),
+		deletedCleanupSleeper: newDynamicSleeper(10, 2*time.Second, false),
 	}
 
 	// start cleanup stale uploads go-routine.
@@ -182,6 +182,10 @@ func (es *erasureSingle) Shutdown(ctx context.Context) error {
 	// Add any object layer shutdown activities here.
 	closeStorageDisks(es.disk)
 	return nil
+}
+
+func (es *erasureSingle) SetDriveCounts() []int {
+	return []int{1}
 }
 
 func (es *erasureSingle) BackendInfo() (b madmin.BackendInfo) {
