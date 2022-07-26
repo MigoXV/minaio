@@ -1,6 +1,6 @@
 module github.com/minio/minio
 
-go 1.17
+go 1.18
 
 require (
 	cloud.google.com/go/storage v1.10.0
@@ -48,10 +48,10 @@ require (
 	github.com/minio/dperf v0.4.2
 	github.com/minio/highwayhash v1.0.2
 	github.com/minio/kes v0.20.0
-	github.com/minio/madmin-go v1.4.3
+	github.com/minio/madmin-go v1.4.6
 	github.com/minio/minio-go/v7 v7.0.32
 	github.com/minio/pkg v1.1.26
-	github.com/minio/selfupdate v0.4.0
+	github.com/minio/selfupdate v0.5.0
 	github.com/minio/sha256-simd v1.0.0
 	github.com/minio/simdjson-go v0.4.2
 	github.com/minio/sio v0.3.0
