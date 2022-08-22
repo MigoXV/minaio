@@ -151,7 +151,7 @@ var SubSystemsDynamic = set.CreateStringSet(
 )
 
 // SubSystemsSingleTargets - subsystems which only support single target.
-var SubSystemsSingleTargets = set.CreateStringSet([]string{
+var SubSystemsSingleTargets = set.CreateStringSet(
 	CredentialsSubSys,
 	SiteSubSys,
 	RegionSubSys,
@@ -167,7 +167,9 @@ var SubSystemsSingleTargets = set.CreateStringSet([]string{
 	IdentityPluginSubSys,
 	HealSubSys,
 	ScannerSubSys,
-}...)
+	SubnetSubSys,
+	CallhomeSubSys,
+)
 
 // Constant separators
 const (
@@ -818,6 +820,33 @@ func GetSubSys(s string) (subSys string, inputs []string, tgt string, e error) {
 	return subSys, inputs, tgt, e
 }
 
+// kvFields - converts an input string of form "k1=v1 k2=v2" into
+// fields of ["k1=v1", "k2=v2"], the tokenization of each `k=v`
+// happens with the right number of input keys, if keys
+// input is empty returned value is empty slice as well.
+func kvFields(input string, keys []string) []string {
+	valueIndexes := make([]int, 0, len(keys))
+	for _, key := range keys {
+		i := strings.Index(input, key+KvSeparator)
+		if i == -1 {
+			continue
+		}
+		valueIndexes = append(valueIndexes, i)
+	}
+
+	sort.Ints(valueIndexes)
+	fields := make([]string, len(valueIndexes))
+	for i := range valueIndexes {
+		j := i + 1
+		if j < len(valueIndexes) {
+			fields[i] = strings.TrimSpace(input[valueIndexes[i]:valueIndexes[j]])
+		} else {
+			fields[i] = strings.TrimSpace(input[valueIndexes[i]:])
+		}
+	}
+	return fields
+}
+
 // SetKVS - set specific key values per sub-system.
 func (c Config) SetKVS(s string, defaultKVS map[string]KVS) (dynamic bool, err error) {
 	subSys, inputs, tgt, err := GetSubSys(s)
@@ -827,7 +856,7 @@ func (c Config) SetKVS(s string, defaultKVS map[string]KVS) (dynamic bool, err e
 
 	dynamic = SubSystemsDynamic.Contains(subSys)
 
-	fields := madmin.KvFields(inputs[1], defaultKVS[subSys].Keys())
+	fields := kvFields(inputs[1], defaultKVS[subSys].Keys())
 	if len(fields) == 0 {
 		return false, Errorf("sub-system '%s' cannot have empty keys", subSys)
 	}
@@ -919,7 +948,7 @@ func (c Config) SetKVS(s string, defaultKVS map[string]KVS) (dynamic bool, err e
 func (c Config) CheckValidKeys(subSys string, deprecatedKeys []string) error {
 	defKVS, ok := DefaultKVS[subSys]
 	if !ok {
-		return fmt.Errorf("Subsystem %s does not exist", subSys)
+		return Errorf("Subsystem %s does not exist", subSys)
 	}
 
 	// Make a list of valid keys for the subsystem including the `comment`
@@ -944,7 +973,7 @@ func (c Config) CheckValidKeys(subSys string, deprecatedKeys []string) error {
 
 	isSingleTarget := SubSystemsSingleTargets.Contains(subSys)
 	if isSingleTarget && len(candidates) > 0 {
-		return fmt.Errorf("The following environment variables are unknown: %s",
+		return Errorf("The following environment variables are unknown: %s",
 			strings.Join(candidates.ToSlice(), ", "))
 	}
 
@@ -964,7 +993,7 @@ func (c Config) CheckValidKeys(subSys string, deprecatedKeys []string) error {
 
 		// Whatever remains are invalid env vars - return an error.
 		if len(candidates) > 0 {
-			return fmt.Errorf("The following environment variables are unknown: %s",
+			return Errorf("The following environment variables are unknown: %s",
 				strings.Join(candidates.ToSlice(), ", "))
 		}
 	}
@@ -1000,7 +1029,7 @@ func (c Config) GetAvailableTargets(subSys string) ([]string, error) {
 
 	defKVS, ok := DefaultKVS[subSys]
 	if !ok {
-		return nil, fmt.Errorf("Subsystem %s does not exist", subSys)
+		return nil, Errorf("Subsystem %s does not exist", subSys)
 	}
 
 	kvsMap := c[subSys]
@@ -1131,13 +1160,13 @@ type KVSrc struct {
 func (c Config) GetResolvedConfigParams(subSys, target string) ([]KVSrc, error) {
 	// Initially only support OpenID
 	if !resolvableSubsystems.Contains(subSys) {
-		return nil, fmt.Errorf("unsupported subsystem: %s", subSys)
+		return nil, Errorf("unsupported subsystem: %s", subSys)
 	}
 
 	// Check if config param requested is valid.
 	defKVS, ok := DefaultKVS[subSys]
 	if !ok {
-		return nil, fmt.Errorf("unknown subsystem: %s", subSys)
+		return nil, Errorf("unknown subsystem: %s", subSys)
 	}
 
 	r := make([]KVSrc, 0, len(defKVS)+1)
@@ -1197,7 +1226,7 @@ func (c Config) GetSubsysInfo(subSys string) ([]SubsysInfo, error) {
 	// Check if config param requested is valid.
 	defKVS1, ok := DefaultKVS[subSys]
 	if !ok {
-		return nil, fmt.Errorf("unknown subsystem: %s", subSys)
+		return nil, Errorf("unknown subsystem: %s", subSys)
 	}
 
 	targets, err := c.GetAvailableTargets(subSys)
