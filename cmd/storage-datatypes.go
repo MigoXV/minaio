@@ -229,6 +229,9 @@ type FileInfo struct {
 	// This is mainly used for detecting a particular issue
 	// reported in https://github.com/minio/minio/pull/13803
 	DiskMTime time.Time `msg:"dmt"`
+
+	// Combined checksum when object was uploaded.
+	Checksum []byte `msg:"cs,allownil"`
 }
 
 // Equals checks if fi(FileInfo) matches ofi(FileInfo)
