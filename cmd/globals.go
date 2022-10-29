@@ -27,7 +27,8 @@ import (
 	"time"
 
 	"github.com/minio/console/restapi"
-	minio "github.com/minio/minio-go/v7"
+	"github.com/minio/madmin-go"
+	"github.com/minio/minio-go/v7"
 	"github.com/minio/minio-go/v7/pkg/set"
 	"github.com/minio/minio/internal/bucket/bandwidth"
 	"github.com/minio/minio/internal/config"
@@ -79,7 +80,6 @@ const (
 	globalMinioModeErasureSD       = "mode-server-xl-single"
 	globalMinioModeErasure         = "mode-server-xl"
 	globalMinioModeDistErasure     = "mode-server-distributed-xl"
-	globalMinioModeGatewayPrefix   = "mode-gateway-"
 	globalDirSuffix                = "__XLDIR__"
 	globalDirSuffixWithSlash       = globalDirSuffix + slashSeparator
 
@@ -147,14 +147,8 @@ var (
 	// Indicates if the running minio server is in single drive XL mode.
 	globalIsErasureSD = false
 
-	// Indicates if the running minio is in gateway mode.
-	globalIsGateway = false
-
 	// Indicates if server code should go through testing path.
 	globalIsTesting = false
-
-	// Name of gateway server, e.g S3, NAS etc
-	globalGatewayName = ""
 
 	// This flag is set to 'true' by default
 	globalBrowserEnabled = true
@@ -227,11 +221,10 @@ var (
 
 	// global Trace system to send HTTP request/response
 	// and Storage/OS calls info to registered listeners.
-	globalTrace = pubsub.New(8)
+	globalTrace = pubsub.New[madmin.TraceInfo, madmin.TraceType](8)
 
 	// global Listen system to send S3 API events to registered listeners
-	// Objects are expected to be event.Event
-	globalHTTPListen = pubsub.New(0)
+	globalHTTPListen = pubsub.New[event.Event, pubsub.Mask](0)
 
 	// global console system to send console logs to
 	// registered listeners
@@ -318,9 +311,6 @@ var (
 
 	// Deployment ID - unique per deployment
 	globalDeploymentID string
-
-	// GlobalGatewaySSE sse options
-	GlobalGatewaySSE gatewaySSE
 
 	globalAllHealState *allHealState
 
