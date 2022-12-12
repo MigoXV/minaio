@@ -231,7 +231,14 @@ func xmlDecoder(body io.Reader, v interface{}, size int64) error {
 	d := xml.NewDecoder(lbody)
 	// Ignore any encoding set in the XML body
 	d.CharsetReader = nopCharsetConverter
-	return d.Decode(v)
+	err := d.Decode(v)
+	if errors.Is(err, io.EOF) {
+		err = &xml.SyntaxError{
+			Line: 0,
+			Msg:  err.Error(),
+		}
+	}
+	return err
 }
 
 // hasContentMD5 returns true if Content-MD5 header is set.
@@ -251,9 +258,6 @@ const (
 	// Minimum Part size for multipart upload is 5MiB
 	globalMinPartSize = 5 * humanize.MiByte
 
-	// Maximum Part size for multipart upload is 5GiB
-	globalMaxPartSize = 5 * humanize.GiByte
-
 	// Maximum Part ID for multipart upload is 10000
 	// (Acceptable values range from 1 to 10000 inclusive)
 	globalMaxPartID = 10000
@@ -262,11 +266,6 @@ const (
 // isMaxObjectSize - verify if max object size
 func isMaxObjectSize(size int64) bool {
 	return size > globalMaxObjectSize
-}
-
-// // Check if part size is more than maximum allowed size.
-func isMaxAllowedPartSize(size int64) bool {
-	return size > globalMaxPartSize
 }
 
 // Check if part size is more than or equal to minimum allowed size.
