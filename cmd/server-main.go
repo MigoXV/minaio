@@ -247,9 +247,9 @@ func serverHandleCmdArgs(ctx *cli.Context) {
 	logger.FatalIf(err, "Invalid command line arguments")
 
 	globalLocalNodeName = GetLocalPeer(globalEndpoints, globalMinioHost, globalMinioPort)
-	nodeNameSum := sha256.Sum256([]byte(globalLocalNodeNameHex))
+	nodeNameSum := sha256.Sum256([]byte(globalLocalNodeName))
 	globalLocalNodeNameHex = hex.EncodeToString(nodeNameSum[:])
-
+	globalNodeNamesHex = make(map[string]struct{})
 	globalRemoteEndpoints = make(map[string]Endpoint)
 	for _, z := range globalEndpoints {
 		for _, ep := range z.Endpoints {
@@ -258,6 +258,9 @@ func serverHandleCmdArgs(ctx *cli.Context) {
 			} else {
 				globalRemoteEndpoints[ep.Host] = ep
 			}
+			nodeNameSum := sha256.Sum256([]byte(ep.Host))
+			globalNodeNamesHex[hex.EncodeToString(nodeNameSum[:])] = struct{}{}
+
 		}
 	}
 
@@ -513,7 +516,7 @@ func serverMain(ctx *cli.Context) {
 
 	// Initialize globalConsoleSys system
 	globalConsoleSys = NewConsoleLogger(GlobalContext)
-	logger.AddSystemTarget(globalConsoleSys)
+	logger.AddSystemTarget(GlobalContext, globalConsoleSys)
 
 	// Perform any self-tests
 	bitrotSelfTest()
@@ -661,10 +664,7 @@ func serverMain(ctx *cli.Context) {
 			setConsoleSrv(srv)
 
 			go func() {
-				server := newConsoleServerFn()
-				logger.FatalIf(server.Listen(), "Unable to initialize console server's sockets")
-				daemon.SdNotify(false, daemon.SdNotifyReady)
-				logger.FatalIf(server.Serve(), "Unable to initialize console server")
+				logger.FatalIf(newConsoleServerFn().Serve(), "Unable to initialize console server")
 			}()
 		}
 
@@ -786,6 +786,8 @@ func serverMain(ctx *cli.Context) {
 		}
 		logger.Info("======")
 	}
+
+	daemon.SdNotify(false, daemon.SdNotifyReady)
 
 	<-globalOSSignalCh
 }
