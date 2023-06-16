@@ -43,15 +43,15 @@ require (
 	github.com/lithammer/shortuuid/v4 v4.0.0
 	github.com/miekg/dns v1.1.54
 	github.com/minio/cli v1.24.2
-	github.com/minio/console v0.29.0
+	github.com/minio/console v0.30.0
 	github.com/minio/csvparser v1.0.0
 	github.com/minio/dperf v0.4.4
 	github.com/minio/highwayhash v1.0.2
 	github.com/minio/kes-go v0.1.0
 	github.com/minio/madmin-go/v2 v2.2.0
-	github.com/minio/minio-go/v7 v7.0.55-0.20230525060734-b7836f021bfb
+	github.com/minio/minio-go/v7 v7.0.57
 	github.com/minio/mux v1.9.0
-	github.com/minio/pkg v1.7.2
+	github.com/minio/pkg v1.7.3
 	github.com/minio/selfupdate v0.6.0
 	github.com/minio/sha256-simd v1.0.1
 	github.com/minio/simdjson-go v0.4.5
@@ -167,7 +167,7 @@ require (
 	github.com/lestrrat-go/blackmagic v1.0.1 // indirect
 	github.com/lestrrat-go/httpcc v1.0.1 // indirect
 	github.com/lestrrat-go/iter v1.0.2 // indirect
-	github.com/lestrrat-go/jwx v1.2.25 // indirect
+	github.com/lestrrat-go/jwx v1.2.26 // indirect
 	github.com/lestrrat-go/option v1.0.1 // indirect
 	github.com/lucasb-eyer/go-colorful v1.2.0 // indirect
 	github.com/lufia/plan9stats v0.0.0-20230326075908-cb1d2100619a // indirect
