@@ -35,7 +35,7 @@ For deployments behind a load balancer, use the load balancer hostname instead o
 | `minio_cluster_usage_version_total`          | Total number of versions (includes delete marker) in a cluster |
 | `minio_cluster_usage_deletemarker_total`     | Total number of delete markers in a cluster                    |
 | `minio_cluster_usage_total_bytes`            | Total cluster usage in bytes                                   |
-| `minio_cluster_buckets_total`                | Total number of buckets in the cluster                         |
+| `minio_cluster_bucket_total`                 | Total number of buckets in the cluster                         |
 
 ## Cluster Drive Metrics
 
@@ -170,16 +170,20 @@ For deployments with [bucket](https://min.io/docs/minio/linux/administration/buc
 
 ## Drive Metrics
 
-| Name                             | Description                                                         |
-|:---------------------------------|:--------------------------------------------------------------------|
-| `minio_node_drive_free_bytes`    | Total storage available on a drive.                                 |
-| `minio_node_drive_free_inodes`   | Total free inodes.                                                  |
-| `minio_node_drive_latency_us`    | Average last minute latency in µs for drive API storage operations. |
-| `minio_node_drive_offline_total` | Total drives offline in this node.                                  |
-| `minio_node_drive_online_total`  | Total drives online in this node.                                   |
-| `minio_node_drive_total`         | Total drives in this node.                                          |
-| `minio_node_drive_total_bytes`   | Total storage on a drive.                                           |
-| `minio_node_drive_used_bytes`    | Total storage used on a drive.                                      |
+| Name                                   | Description                                                                         |
+|:---------------------------------------|:------------------------------------------------------------------------------------|
+| `minio_node_drive_free_bytes`          | Total storage available on a drive.                                                 |
+| `minio_node_drive_free_inodes`         | Total free inodes.                                                                  |
+| `minio_node_drive_latency_us`          | Average last minute latency in µs for drive API storage operations.                 |
+| `minio_node_drive_offline_total`       | Total drives offline in this node.                                                  |
+| `minio_node_drive_online_total`        | Total drives online in this node.                                                   |
+| `minio_node_drive_total`               | Total drives in this node.                                                          |
+| `minio_node_drive_total_bytes`         | Total storage on a drive.                                                           |
+| `minio_node_drive_used_bytes`          | Total storage used on a drive.                                                      |
+| `minio_node_drive_errors_timeout`      | Total number of drive timeout errors since server start                             |
+| `minio_node_drive_errors_availability` | Total number of drive I/O errors, permission denied and timeouts since server start |
+| `minio_node_drive_io_waiting`          | Total number I/O operations waiting on drive                                        |
+| `minio_node_drive_io_tokens`           | Total number concurrent I/O operations configured on drive                          |
 
 ## Identity and Access Management (IAM) Metrics
 
@@ -228,6 +232,7 @@ For deployments with [bucket](https://min.io/docs/minio/linux/administration/buc
 | `minio_node_io_write_bytes`                | Total bytes written by the process to the underlying storage system, /proc/[pid]/io write_bytes.                |
 | `minio_node_process_cpu_total_seconds`     | Total user and system CPU time spent in seconds.                                                                |
 | `minio_node_process_resident_memory_bytes` | Resident memory size in bytes.                                                                                  |
+| `minio_node_process_virtual_memory_bytes`  | Virtual memory size in bytes.                                                                                   |
 | `minio_node_process_starttime_seconds`     | Start time for MinIO process per node, time in seconds since Unix epoc.                                         |
 | `minio_node_process_uptime_seconds`        | Uptime for MinIO process per node in seconds.                                                                   |
 
@@ -347,20 +352,20 @@ For deployments behind a load balancer, use the load balancer hostname instead o
 
 ## Network Interface Metrics
 
-| Name                          | Description                                   |
-|:------------------------------|:----------------------------------------------|
-| `minio_node_if_rx_bytes`      | Bytes received on the interface in 60s.       |
-| `minio_node_if_rx_bytes_avg`  | Bytes received on the interface in 60s (avg). |
-| `minio_node_if_rx_bytes_max`  | Bytes received on the interface in 60s (max). |
-| `minio_node_if_rx_errors`     | Receive errors in 60s.                        |
-| `minio_node_if_rx_errors_avg` | Receive errors in 60s (avg).                  |
-| `minio_node_if_rx_errors_max` | Receive errors in 60s (max).                  |
-| `minio_node_if_tx_bytes`      | Bytes transmitted in 60s.                     |
-| `minio_node_if_tx_bytes_avg`  | Bytes transmitted in 60s (avg).               |
-| `minio_node_if_tx_bytes_max`  | Bytes transmitted in 60s (max).               |
-| `minio_node_if_tx_errors`     | Transmit errors in 60s.                       |
-| `minio_node_if_tx_errors_avg` | Transmit errors in 60s (avg).                 |
-| `minio_node_if_tx_errors_max` | Transmit errors in 60s (max).                 |
+| Name                          | Description                                                |
+|:------------------------------|:-----------------------------------------------------------|
+| `minio_node_if_rx_bytes`      | Bytes received on the interface in 60s.                    |
+| `minio_node_if_rx_bytes_avg`  | Bytes received on the interface in 60s (avg) since uptime. |
+| `minio_node_if_rx_bytes_max`  | Bytes received on the interface in 60s (max) since uptime. |
+| `minio_node_if_rx_errors`     | Receive errors in 60s.                                     |
+| `minio_node_if_rx_errors_avg` | Receive errors in 60s (avg).                               |
+| `minio_node_if_rx_errors_max` | Receive errors in 60s (max).                               |
+| `minio_node_if_tx_bytes`      | Bytes transmitted in 60s.                                  |
+| `minio_node_if_tx_bytes_avg`  | Bytes transmitted in 60s (avg).                            |
+| `minio_node_if_tx_bytes_max`  | Bytes transmitted in 60s (max).                            |
+| `minio_node_if_tx_errors`     | Transmit errors in 60s.                                    |
+| `minio_node_if_tx_errors_avg` | Transmit errors in 60s (avg).                              |
+| `minio_node_if_tx_errors_max` | Transmit errors in 60s (max).                              |
 
 ## CPU Metrics
 
