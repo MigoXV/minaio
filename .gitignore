@@ -8,6 +8,7 @@ outputs/
 cover.out
 *~
 /minio
+/minaio
 site/
 **/*.test
 **/*.sublime-workspace

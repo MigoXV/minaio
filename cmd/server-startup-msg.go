@@ -25,8 +25,8 @@ import (
 
 	xnet "github.com/minio/pkg/v3/net"
 
-	"github.com/minio/minio/internal/color"
-	"github.com/minio/minio/internal/logger"
+	"github.com/MigoXV/minaio/internal/color"
+	"github.com/MigoXV/minaio/internal/logger"
 )
 
 // generates format string depending on the string length and padding.

@@ -26,13 +26,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/MigoXV/minaio/internal/amztime"
+	"github.com/MigoXV/minaio/internal/bucket/lifecycle"
+	objectlock "github.com/MigoXV/minaio/internal/bucket/object/lock"
+	"github.com/MigoXV/minaio/internal/bucket/replication"
+	"github.com/MigoXV/minaio/internal/bucket/versioning"
+	xhttp "github.com/MigoXV/minaio/internal/http"
 	"github.com/google/uuid"
-	"github.com/minio/minio/internal/amztime"
-	"github.com/minio/minio/internal/bucket/lifecycle"
-	objectlock "github.com/minio/minio/internal/bucket/object/lock"
-	"github.com/minio/minio/internal/bucket/replication"
-	"github.com/minio/minio/internal/bucket/versioning"
-	xhttp "github.com/minio/minio/internal/http"
 )
 
 func TestApplyNewerNoncurrentVersionsLimit(t *testing.T) {

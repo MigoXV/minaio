@@ -6,14 +6,14 @@ set -x
 
 WORK_DIR="$PWD/.verify-$RANDOM"
 MINIO_CONFIG_DIR="$WORK_DIR/.minio"
-MINIO=("$PWD/minio" --config-dir "$MINIO_CONFIG_DIR" server)
+MINIO=("$PWD/minaio" --config-dir "$MINIO_CONFIG_DIR" server)
 
-if [ ! -x "$PWD/minio" ]; then
+if [ ! -x "$PWD/minaio" ]; then
 	echo "minio executable binary not found in current directory"
 	exit 1
 fi
 
-if [ ! -x "$PWD/minio" ]; then
+if [ ! -x "$PWD/minaio" ]; then
 	echo "minio executable binary not found in current directory"
 	exit 1
 fi
@@ -72,7 +72,7 @@ function start_minio_4drive() {
 		"${PWD}/mc" cat --vid "${vid}" minio/bucket/testobj | md5sum
 	done
 
-	pkill minio
+	pkill minaio
 	sleep 3
 }
 

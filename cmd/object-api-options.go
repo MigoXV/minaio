@@ -25,11 +25,11 @@ import (
 	"strings"
 	"time"
 
+	"github.com/MigoXV/minaio/internal/crypto"
+	"github.com/MigoXV/minaio/internal/hash"
+	xhttp "github.com/MigoXV/minaio/internal/http"
 	"github.com/google/uuid"
 	"github.com/minio/minio-go/v7/pkg/encrypt"
-	"github.com/minio/minio/internal/crypto"
-	"github.com/minio/minio/internal/hash"
-	xhttp "github.com/minio/minio/internal/http"
 )
 
 func getDefaultOpts(header http.Header, copySource bool, metadata map[string]string) (opts ObjectOptions, err error) {

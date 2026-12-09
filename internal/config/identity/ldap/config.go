@@ -25,9 +25,9 @@ import (
 	"sort"
 	"time"
 
+	"github.com/MigoXV/minaio/internal/config"
+	"github.com/MigoXV/minaio/internal/crypto"
 	"github.com/minio/madmin-go/v3"
-	"github.com/minio/minio/internal/config"
-	"github.com/minio/minio/internal/crypto"
 	"github.com/minio/pkg/v3/ldap"
 )
 

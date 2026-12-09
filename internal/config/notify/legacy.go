@@ -22,8 +22,8 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/minio/minio/internal/config"
-	"github.com/minio/minio/internal/event/target"
+	"github.com/MigoXV/minaio/internal/config"
+	"github.com/MigoXV/minaio/internal/event/target"
 )
 
 // SetNotifyKafka - helper for config migration from older config.

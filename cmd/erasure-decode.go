@@ -25,7 +25,7 @@ import (
 	"sync"
 	"sync/atomic"
 
-	xioutil "github.com/minio/minio/internal/ioutil"
+	xioutil "github.com/MigoXV/minaio/internal/ioutil"
 )
 
 // Reads in parallel from readers.

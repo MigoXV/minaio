@@ -23,10 +23,10 @@ import (
 	"io"
 	"net/http"
 
+	"github.com/MigoXV/minaio/internal/bucket/versioning"
+	"github.com/MigoXV/minaio/internal/logger"
 	humanize "github.com/dustin/go-humanize"
 	"github.com/minio/madmin-go/v3"
-	"github.com/minio/minio/internal/bucket/versioning"
-	"github.com/minio/minio/internal/logger"
 	"github.com/minio/mux"
 	"github.com/minio/pkg/v3/policy"
 )

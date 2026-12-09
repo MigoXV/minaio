@@ -35,13 +35,13 @@ func genLDFlags(version string) string {
 	copyrightYear := strconv.Itoa(date.Year())
 	commit := commitID()
 	ldflagsStr := "-s -w"
-	ldflagsStr += " -X github.com/minio/minio/cmd.Version=" + version
-	ldflagsStr += " -X github.com/minio/minio/cmd.CopyrightYear=" + copyrightYear
-	ldflagsStr += " -X github.com/minio/minio/cmd.ReleaseTag=" + releaseTag
-	ldflagsStr += " -X github.com/minio/minio/cmd.CommitID=" + commit
-	ldflagsStr += " -X github.com/minio/minio/cmd.ShortCommitID=" + commit[:12]
-	ldflagsStr += " -X github.com/minio/minio/cmd.GOPATH=" + os.Getenv("GOPATH")
-	ldflagsStr += " -X github.com/minio/minio/cmd.GOROOT=" + os.Getenv("GOROOT")
+	ldflagsStr += " -X github.com/MigoXV/minaio/cmd.Version=" + version
+	ldflagsStr += " -X github.com/MigoXV/minaio/cmd.CopyrightYear=" + copyrightYear
+	ldflagsStr += " -X github.com/MigoXV/minaio/cmd.ReleaseTag=" + releaseTag
+	ldflagsStr += " -X github.com/MigoXV/minaio/cmd.CommitID=" + commit
+	ldflagsStr += " -X github.com/MigoXV/minaio/cmd.ShortCommitID=" + commit[:12]
+	ldflagsStr += " -X github.com/MigoXV/minaio/cmd.GOPATH=" + os.Getenv("GOPATH")
+	ldflagsStr += " -X github.com/MigoXV/minaio/cmd.GOROOT=" + os.Getenv("GOROOT")
 	return ldflagsStr
 }
 

@@ -2,7 +2,7 @@
 set -euo pipefail
 repo=$(git -C "$(dirname "$0")" rev-parse --show-toplevel)
 local_dir=$repo/ops/minio-lan/.local
-for file in "$repo/.local/minio" "$repo/.local/minio-lan-gateway" "$local_dir/minio.env" "$local_dir/gateway.json"; do
+for file in "$repo/.local/minaio" "$repo/.local/minio-lan-gateway" "$local_dir/minio.env" "$local_dir/gateway.json"; do
   [[ -f "$file" ]] || { echo "Missing local deployment file: $file" >&2; exit 1; }
 done
 # Unit files have systemd-specific escaping rules. Reject unsupported paths.
@@ -20,7 +20,7 @@ After=network-online.target
 WorkingDirectory=$repo
 EnvironmentFile=$repo/console-custom/browser.env
 EnvironmentFile=$local_dir/minio.env
-ExecStart=$repo/.local/minio server --address 127.0.0.1:19000 --console-address 127.0.0.1:19001 --certs-dir $local_dir/backend-certs $local_dir/data
+ExecStart=$repo/.local/minaio server --address 127.0.0.1:19000 --console-address 127.0.0.1:19001 --certs-dir $local_dir/backend-certs $local_dir/data
 Restart=on-failure
 RestartSec=5
 TimeoutStopSec=60

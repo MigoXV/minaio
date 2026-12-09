@@ -14,7 +14,16 @@ if (!candidate || !fs.statSync(candidate).isFile())
   throw new Error(
     "Usage: node console-custom/deploy.mjs <verified candidate binary>",
   );
-const live = path.join(repo, ".local/minio");
+const service = "minio-lan.service";
+const execStart = execFileSync(
+  "systemctl",
+  ["--user", "show", service, "-p", "ExecStart", "--value"],
+  { encoding: "utf8" },
+);
+const live = ["minaio", "minio"]
+  .map(name => path.join(repo, ".local", name))
+  .find(binary => execStart.includes(`path=${binary} ;`));
+if (!live) throw new Error("The legacy systemd service must point to a local MinaIO or MinIO binary");
 if (candidate === live) throw new Error("Candidate must be a separate file");
 execFileSync(candidate, ["--version"], { stdio: "ignore", timeout: 10000 });
 const stamp = new Date().toISOString().replace(/[:.]/g, "-");
@@ -22,7 +31,6 @@ const backup = path.join(repo, ".local", `minio-before-${stamp}`);
 const record = path.join(repo, ".local/figma-deployment.json");
 const hash = (p) =>
   crypto.createHash("sha256").update(fs.readFileSync(p)).digest("hex");
-const service = "minio-lan.service";
 const gatewayPID = execFileSync(
   "systemctl",
   ["--user", "show", "minio-lan-gateway.service", "-p", "MainPID", "--value"],

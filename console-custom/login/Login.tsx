@@ -73,25 +73,25 @@ export default function Login() {
           使用文档
         </a>
         <a
-          href="https://github.com/minio/minio"
+          href="https://github.com/MigoXV/minaio"
           target="_blank"
           rel="noopener noreferrer"
         >
           GitHub
         </a>
         <a
-          href="https://subnet.min.io/?ref=con"
+          href="https://github.com/MigoXV/minaio/issues"
           target="_blank"
           rel="noopener noreferrer"
         >
           技术支持
         </a>
         <a
-          href="https://min.io/download/?ref=con"
+          href="https://github.com/MigoXV/minaio/releases"
           target="_blank"
           rel="noopener noreferrer"
         >
-          下载
+          发布
         </a>
       </footer>
     </main>
