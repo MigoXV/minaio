@@ -21,9 +21,9 @@ import (
 	"context"
 	"time"
 
-	"github.com/minio/minio/internal/dsync"
-	"github.com/minio/minio/internal/grid"
-	"github.com/minio/minio/internal/logger"
+	"github.com/MigoXV/minaio/internal/dsync"
+	"github.com/MigoXV/minaio/internal/grid"
+	"github.com/MigoXV/minaio/internal/logger"
 )
 
 // To abstract a node over network.

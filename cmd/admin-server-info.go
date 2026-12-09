@@ -27,9 +27,9 @@ import (
 	"strings"
 	"time"
 
+	"github.com/MigoXV/minaio/internal/config"
+	"github.com/MigoXV/minaio/internal/kms"
 	"github.com/minio/madmin-go/v3"
-	"github.com/minio/minio/internal/config"
-	"github.com/minio/minio/internal/kms"
 	xnet "github.com/minio/pkg/v3/net"
 )
 

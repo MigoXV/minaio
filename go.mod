@@ -1,4 +1,4 @@
-module github.com/minio/minio
+module github.com/MigoXV/minaio
 
 go 1.24.0
 

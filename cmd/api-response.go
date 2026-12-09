@@ -29,12 +29,12 @@ import (
 	"strings"
 	"time"
 
-	"github.com/minio/minio/internal/amztime"
-	"github.com/minio/minio/internal/crypto"
-	"github.com/minio/minio/internal/handlers"
-	"github.com/minio/minio/internal/hash"
-	xhttp "github.com/minio/minio/internal/http"
-	"github.com/minio/minio/internal/logger"
+	"github.com/MigoXV/minaio/internal/amztime"
+	"github.com/MigoXV/minaio/internal/crypto"
+	"github.com/MigoXV/minaio/internal/handlers"
+	"github.com/MigoXV/minaio/internal/hash"
+	xhttp "github.com/MigoXV/minaio/internal/http"
+	"github.com/MigoXV/minaio/internal/logger"
 	"github.com/minio/pkg/v3/policy"
 	xxml "github.com/minio/xxml"
 )

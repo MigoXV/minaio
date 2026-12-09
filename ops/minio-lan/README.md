@@ -1,4 +1,4 @@
-# MinIO 内网部署
+# MinaIO 内网部署
 
 本目录保存开发构建、容器镜像定义、HTTPS 网关源码和验证工具。生产 MinIO 由固定镜像运行；生产数据、凭据、配置、镜像归档及网关运行文件均位于仓库外的 `~/.local/share/minio-prod/`。本仓库不再是生产服务的运行目录。镜像切换与回退约定见 [`container/README.md`](container/README.md)。路由器管理能力独立位于 [`../huawei-router/SKILL.md`](../huawei-router/SKILL.md)，不包含应用部署逻辑。
 
@@ -25,7 +25,7 @@
 bash ops/minio-lan/build.sh
 ```
 
-优先使用仓库本地 `.local/toolchains/go/bin/go`，也可设置 `MINIO_GO` 指向已安装的 Go。当前源代码指定 Go 1.24.8；构建先编译定制前端，再使用仓库已有的版本元数据生成器和 `kqueue` 标签。根 `go.mod/go.sum` 保持不变，本地临时模块文件替换 Console 以嵌入新界面。需要 Node.js 22 和可访问依赖源的网络；Yarn 版本由脚本固定。产物位于仓库根目录 `.local/`，摘要写入 `.local/build.sha256`。
+优先使用仓库本地 `.local/toolchains/go/bin/go`，也可设置 `MINIO_GO` 指向已安装的 Go。当前源代码指定 Go 1.24.8；构建先编译定制前端，再使用仓库已有的版本元数据生成器和 `kqueue` 标签。根 `go.mod/go.sum` 保持不变，本地临时模块文件替换 Console 以嵌入新界面。需要 Node.js 22 和可访问依赖源的网络；Yarn 版本由脚本固定。服务端产物为仓库根目录的 `.local/minaio`，摘要写入 `.local/build.sha256`。
 
 开发测试可将三个模板 `minio.env.example`、`gateway.example.json`、`router.example.json` 复制到本目录 `.local/` 并填写占位符。不要运行 `install-services.sh` 来更新已容器化的生产实例；它只描述旧的主机进程部署方式。私密目录权限为 `0700`，配置文件权限为 `0600`。
 

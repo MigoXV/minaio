@@ -31,9 +31,9 @@ import (
 	"strings"
 	"time"
 
+	"github.com/MigoXV/minaio/internal/config"
+	xhttp "github.com/MigoXV/minaio/internal/http"
 	"github.com/golang-jwt/jwt/v4"
-	"github.com/minio/minio/internal/config"
-	xhttp "github.com/minio/minio/internal/http"
 )
 
 var (

@@ -28,8 +28,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/minio/minio/internal/grid"
-	xioutil "github.com/minio/minio/internal/ioutil"
+	"github.com/MigoXV/minaio/internal/grid"
+	xioutil "github.com/MigoXV/minaio/internal/ioutil"
 )
 
 func renameAllBucketMetacache(epPath string) error {

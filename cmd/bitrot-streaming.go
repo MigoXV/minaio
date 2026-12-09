@@ -25,9 +25,9 @@ import (
 	"io"
 	"sync"
 
-	xhttp "github.com/minio/minio/internal/http"
-	"github.com/minio/minio/internal/ioutil"
-	"github.com/minio/minio/internal/ringbuffer"
+	xhttp "github.com/MigoXV/minaio/internal/http"
+	"github.com/MigoXV/minaio/internal/ioutil"
+	"github.com/MigoXV/minaio/internal/ringbuffer"
 )
 
 // Calculates bitrot in chunks and writes the hash into the stream.

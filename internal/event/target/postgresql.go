@@ -34,10 +34,10 @@ import (
 
 	_ "github.com/lib/pq" // Register postgres driver
 
-	"github.com/minio/minio/internal/event"
-	"github.com/minio/minio/internal/logger"
-	"github.com/minio/minio/internal/once"
-	"github.com/minio/minio/internal/store"
+	"github.com/MigoXV/minaio/internal/event"
+	"github.com/MigoXV/minaio/internal/logger"
+	"github.com/MigoXV/minaio/internal/once"
+	"github.com/MigoXV/minaio/internal/store"
 	xnet "github.com/minio/pkg/v3/net"
 )
 

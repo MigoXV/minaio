@@ -25,36 +25,36 @@ import (
 	"sync"
 	"time"
 
+	"github.com/MigoXV/minaio/internal/bpool"
+	"github.com/MigoXV/minaio/internal/bucket/bandwidth"
+	"github.com/MigoXV/minaio/internal/config"
+	"github.com/MigoXV/minaio/internal/config/browser"
+	"github.com/MigoXV/minaio/internal/grid"
+	"github.com/MigoXV/minaio/internal/handlers"
+	"github.com/MigoXV/minaio/internal/kms"
 	consoleapi "github.com/minio/console/api"
 	"github.com/minio/dnscache"
 	"github.com/minio/madmin-go/v3"
 	"github.com/minio/minio-go/v7"
 	"github.com/minio/minio-go/v7/pkg/set"
-	"github.com/minio/minio/internal/bpool"
-	"github.com/minio/minio/internal/bucket/bandwidth"
-	"github.com/minio/minio/internal/config"
-	"github.com/minio/minio/internal/config/browser"
-	"github.com/minio/minio/internal/grid"
-	"github.com/minio/minio/internal/handlers"
-	"github.com/minio/minio/internal/kms"
 	"go.uber.org/atomic"
 
+	"github.com/MigoXV/minaio/internal/auth"
+	"github.com/MigoXV/minaio/internal/config/callhome"
+	"github.com/MigoXV/minaio/internal/config/compress"
+	"github.com/MigoXV/minaio/internal/config/dns"
+	"github.com/MigoXV/minaio/internal/config/drive"
+	idplugin "github.com/MigoXV/minaio/internal/config/identity/plugin"
+	polplugin "github.com/MigoXV/minaio/internal/config/policy/plugin"
+	"github.com/MigoXV/minaio/internal/config/storageclass"
+	"github.com/MigoXV/minaio/internal/config/subnet"
+	xhttp "github.com/MigoXV/minaio/internal/http"
 	"github.com/dustin/go-humanize"
-	"github.com/minio/minio/internal/auth"
-	"github.com/minio/minio/internal/config/callhome"
-	"github.com/minio/minio/internal/config/compress"
-	"github.com/minio/minio/internal/config/dns"
-	"github.com/minio/minio/internal/config/drive"
-	idplugin "github.com/minio/minio/internal/config/identity/plugin"
-	polplugin "github.com/minio/minio/internal/config/policy/plugin"
-	"github.com/minio/minio/internal/config/storageclass"
-	"github.com/minio/minio/internal/config/subnet"
-	xhttp "github.com/minio/minio/internal/http"
 	etcd "go.etcd.io/etcd/client/v3"
 
-	levent "github.com/minio/minio/internal/config/lambda/event"
-	"github.com/minio/minio/internal/event"
-	"github.com/minio/minio/internal/pubsub"
+	levent "github.com/MigoXV/minaio/internal/config/lambda/event"
+	"github.com/MigoXV/minaio/internal/event"
+	"github.com/MigoXV/minaio/internal/pubsub"
 	"github.com/minio/pkg/v3/certs"
 	"github.com/minio/pkg/v3/env"
 	xnet "github.com/minio/pkg/v3/net"
@@ -200,9 +200,6 @@ var (
 
 	// globalBrowserConfig Browser user configurable settings
 	globalBrowserConfig browser.Config
-
-	// This flag is set to 'true' when MINIO_UPDATE env is set to 'off'. Default is false.
-	globalInplaceUpdateDisabled = false
 
 	// Captures site name and region
 	globalSite config.Site

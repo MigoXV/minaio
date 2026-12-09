@@ -4,14 +4,14 @@
 set -E
 set -o pipefail
 
-if [ ! -x "$PWD/minio" ]; then
+if [ ! -x "$PWD/minaio" ]; then
 	echo "minio executable binary not found in current directory"
 	exit 1
 fi
 
 WORK_DIR="$PWD/.verify-$RANDOM"
 MINIO_CONFIG_DIR="$WORK_DIR/.minio"
-MINIO=("$PWD/minio" --config-dir "$MINIO_CONFIG_DIR" server)
+MINIO=("$PWD/minaio" --config-dir "$MINIO_CONFIG_DIR" server)
 GOPATH=/tmp/gopath
 
 function start_minio_3_node() {
@@ -53,23 +53,23 @@ function start_minio_3_node() {
 	[ ${first_time} -ne 0 ] && sleep 120
 
 	if ! ps -p $pid1 1>&2 >/dev/null; then
-		echo "minio server 1 is not running" && fail
+		echo "minaio server 1 is not running" && fail
 	fi
 
 	if ! ps -p $pid2 1>&2 >/dev/null; then
-		echo "minio server 2 is not running" && fail
+		echo "minaio server 2 is not running" && fail
 	fi
 
 	if ! ps -p $pid3 1>&2 >/dev/null; then
-		echo "minio server 3 is not running" && fail
+		echo "minaio server 3 is not running" && fail
 	fi
 
-	if ! pkill minio; then
+	if ! pkill minaio; then
 		fail
 	fi
 
 	sleep 1
-	if pgrep minio; then
+	if pgrep minaio; then
 		# forcibly killing, to proceed further properly.
 		if ! pkill -9 minio; then
 			echo "no minio process running anymore, proceed."

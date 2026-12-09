@@ -1,11 +1,11 @@
 openapi: 3.0.3
 info:
-  title: MinIO LAN management extension
+  title: MinaIO LAN management extension
   version: 1.0.0
   description: >-
     Same-origin Console routes implemented in server/manage.go. Every request
     requires the Console session cookie; mutations require a matching Origin
-    and same-origin Fetch Metadata. MinIO itself authorizes each operation with
+    and same-origin Fetch Metadata. MinaIO authorizes each operation with
     the session's STS credentials. Error responses never include secret values.
 servers:
   - url: /api/v1/manage

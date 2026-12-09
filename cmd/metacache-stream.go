@@ -25,10 +25,10 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/MigoXV/minaio/internal/bpool"
+	xioutil "github.com/MigoXV/minaio/internal/ioutil"
 	jsoniter "github.com/json-iterator/go"
 	"github.com/klauspost/compress/s2"
-	"github.com/minio/minio/internal/bpool"
-	xioutil "github.com/minio/minio/internal/ioutil"
 	"github.com/tinylib/msgp/msgp"
 	"github.com/valyala/bytebufferpool"
 )

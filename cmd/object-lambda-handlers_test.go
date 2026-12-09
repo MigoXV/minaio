@@ -30,12 +30,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/MigoXV/minaio/internal/auth"
+	"github.com/MigoXV/minaio/internal/config"
+	"github.com/MigoXV/minaio/internal/config/lambda"
+	levent "github.com/MigoXV/minaio/internal/config/lambda/event"
+	xhttp "github.com/MigoXV/minaio/internal/http"
 	"github.com/minio/minio-go/v7/pkg/signer"
-	"github.com/minio/minio/internal/auth"
-	"github.com/minio/minio/internal/config"
-	"github.com/minio/minio/internal/config/lambda"
-	levent "github.com/minio/minio/internal/config/lambda/event"
-	xhttp "github.com/minio/minio/internal/http"
 )
 
 func TestGetObjectLambdaHandler(t *testing.T) {

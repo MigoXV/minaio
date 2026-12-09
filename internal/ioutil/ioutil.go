@@ -27,9 +27,9 @@ import (
 	"runtime/debug"
 	"time"
 
+	"github.com/MigoXV/minaio/internal/bpool"
+	"github.com/MigoXV/minaio/internal/disk"
 	"github.com/dustin/go-humanize"
-	"github.com/minio/minio/internal/bpool"
-	"github.com/minio/minio/internal/disk"
 )
 
 // Block sizes constant.

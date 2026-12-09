@@ -10,8 +10,8 @@ umask 077
 mkdir -p .local
 bash console-custom/build.sh
 ldflags=$("$go_bin" run buildscripts/gen-ldflags.go)
-CGO_ENABLED=0 "$go_bin" build -modfile .local/console-build.mod -mod=readonly -tags kqueue -trimpath -ldflags "$ldflags" -o .local/minio .
+CGO_ENABLED=0 "$go_bin" build -modfile .local/console-build.mod -mod=readonly -tags kqueue -trimpath -ldflags "$ldflags" -o .local/minaio .
 CGO_ENABLED=0 "$go_bin" build -mod=readonly -trimpath -o .local/minio-lan-gateway ./ops/minio-lan/gateway
 CGO_ENABLED=0 "$go_bin" build -mod=readonly -trimpath -o .local/minio-lan-verify ./ops/minio-lan/verify
-.local/minio --version
-sha256sum .local/minio .local/minio-lan-gateway .local/minio-lan-verify > .local/build.sha256
+.local/minaio --version
+sha256sum .local/minaio .local/minio-lan-gateway .local/minio-lan-verify > .local/build.sha256
