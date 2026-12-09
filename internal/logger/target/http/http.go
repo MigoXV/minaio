@@ -32,12 +32,12 @@ import (
 	"sync/atomic"
 	"time"
 
+	xhttp "github.com/MigoXV/minaio/internal/http"
+	xioutil "github.com/MigoXV/minaio/internal/ioutil"
+	types "github.com/MigoXV/minaio/internal/logger/target/loggertypes"
+	"github.com/MigoXV/minaio/internal/once"
+	"github.com/MigoXV/minaio/internal/store"
 	jsoniter "github.com/json-iterator/go"
-	xhttp "github.com/minio/minio/internal/http"
-	xioutil "github.com/minio/minio/internal/ioutil"
-	types "github.com/minio/minio/internal/logger/target/loggertypes"
-	"github.com/minio/minio/internal/once"
-	"github.com/minio/minio/internal/store"
 	xnet "github.com/minio/pkg/v3/net"
 	"github.com/valyala/bytebufferpool"
 )

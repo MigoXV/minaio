@@ -23,8 +23,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/MigoXV/minaio/internal/cachevalue"
 	jsoniter "github.com/json-iterator/go"
-	"github.com/minio/minio/internal/cachevalue"
 )
 
 const (

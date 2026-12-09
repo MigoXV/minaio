@@ -30,11 +30,11 @@ import (
 	"strings"
 	"time"
 
+	"github.com/MigoXV/minaio/internal/amztime"
+	xhttp "github.com/MigoXV/minaio/internal/http"
 	"github.com/beevik/ntp"
-	"github.com/minio/minio/internal/amztime"
-	xhttp "github.com/minio/minio/internal/http"
 
-	"github.com/minio/minio/internal/logger"
+	"github.com/MigoXV/minaio/internal/logger"
 	"github.com/minio/pkg/v3/env"
 )
 

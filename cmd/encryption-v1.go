@@ -35,14 +35,14 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/MigoXV/minaio/internal/crypto"
+	"github.com/MigoXV/minaio/internal/etag"
+	"github.com/MigoXV/minaio/internal/hash"
+	"github.com/MigoXV/minaio/internal/hash/sha256"
+	xhttp "github.com/MigoXV/minaio/internal/http"
+	"github.com/MigoXV/minaio/internal/kms"
+	"github.com/MigoXV/minaio/internal/logger"
 	"github.com/minio/kms-go/kes"
-	"github.com/minio/minio/internal/crypto"
-	"github.com/minio/minio/internal/etag"
-	"github.com/minio/minio/internal/hash"
-	"github.com/minio/minio/internal/hash/sha256"
-	xhttp "github.com/minio/minio/internal/http"
-	"github.com/minio/minio/internal/kms"
-	"github.com/minio/minio/internal/logger"
 	"github.com/minio/sio"
 )
 

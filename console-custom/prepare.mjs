@@ -42,12 +42,29 @@ for (const patch of [fs.readFileSync(path.join(custom, 'patches/audio-preview.pa
     stdio: ['pipe', 'inherit', 'inherit'],
   });
 }
+const htmlPath = path.join(workspace, 'web-app/public/index.html');
+const html = fs.readFileSync(htmlPath, 'utf8');
+fs.writeFileSync(htmlPath, html.replaceAll('MinIO Console', 'MinaIO Console'));
+
+const manifestPath = path.join(workspace, 'web-app/public/manifest.json');
+const manifest = JSON.parse(fs.readFileSync(path.join(upstream, 'web-app/public/manifest.json'), 'utf8'));
+manifest.name = 'MinaIO Console';
+manifest.short_name = 'MinaIO';
+manifest.icons = ['vallum', 'abyssus'].map(theme => ({
+  src: `brand/favicon-${theme}.svg`,
+  sizes: 'any',
+  type: 'image/svg+xml',
+}));
+fs.writeFileSync(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`);
+
 const configurePath = path.join(workspace, 'api/configure_console.go');
 const configure = fs.readFileSync(configurePath, 'utf8');
 const originalHandler = 'return setupGlobalMiddleware(api.Serve(setupMiddlewares))';
 if (!configure.includes(originalHandler)) throw new Error('Console handler changed; rebase the management route');
 fs.writeFileSync(configurePath, configure.replace(originalHandler, 'return setupGlobalMiddleware(newManagementHandler(api.Serve(setupMiddlewares)))'));
-fs.copyFileSync(path.join(custom, 'server/manage.go'), path.join(workspace, 'api/manage.go'));
+// This file compiles in the Console api package with the upstream helpers.
+const managementSource = fs.readFileSync(path.join(custom, 'server/manage.go'), 'utf8');
+fs.writeFileSync(path.join(workspace, 'api/manage.go'), managementSource.replace(/^\/\/go:build ignore\n\n/, ''));
 fs.copyFileSync(path.join(custom, 'appearance-init.js'), path.join(workspace, 'web-app/public/appearance-init.js'));
 fs.cpSync(path.join(custom, 'public/brand'), path.join(workspace, 'web-app/public/brand'), { recursive: true });
 fs.cpSync(path.join(custom, 'ui'), path.join(workspace, 'web-app/src/custom'), { recursive: true });

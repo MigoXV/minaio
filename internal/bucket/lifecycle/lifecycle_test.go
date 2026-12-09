@@ -28,10 +28,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/MigoXV/minaio/internal/bucket/object/lock"
+	xhttp "github.com/MigoXV/minaio/internal/http"
 	"github.com/dustin/go-humanize"
 	"github.com/google/uuid"
-	"github.com/minio/minio/internal/bucket/object/lock"
-	xhttp "github.com/minio/minio/internal/http"
 )
 
 func TestParseAndValidateLifecycleConfig(t *testing.T) {

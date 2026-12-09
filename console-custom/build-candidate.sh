@@ -9,8 +9,9 @@ bash console-custom/build.sh
 if [[ -n "${MINIO_PREVIOUS_CONSOLE_URL:-}" ]]; then
   node console-custom/preserve-assets.mjs "$MINIO_PREVIOUS_CONSOLE_URL"
 fi
-candidate=${MINIO_CANDIDATE:-$repo/.local/minio-figma-candidate}
-if [[ "$(realpath -m "$candidate")" == "$repo/.local/minio" ]]; then
+candidate=${MINIO_CANDIDATE:-$repo/.local/minaio-candidate}
+if [[ "$(realpath -m "$candidate")" == "$repo/.local/minaio" ||
+      "$(realpath -m "$candidate")" == "$repo/.local/minio" ]]; then
   echo 'Candidate output must not be the live binary' >&2
   exit 1
 fi

@@ -23,9 +23,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/MigoXV/minaio/internal/bucket/replication"
+	xhttp "github.com/MigoXV/minaio/internal/http"
 	"github.com/minio/madmin-go/v3"
-	"github.com/minio/minio/internal/bucket/replication"
-	xhttp "github.com/minio/minio/internal/http"
 )
 
 var configs = []replication.Config{

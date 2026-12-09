@@ -31,8 +31,8 @@ import (
 	"strconv"
 	"testing"
 
+	"github.com/MigoXV/minaio/internal/config/storageclass"
 	"github.com/dustin/go-humanize"
-	"github.com/minio/minio/internal/config/storageclass"
 )
 
 func TestRepeatPutObjectPart(t *testing.T) {

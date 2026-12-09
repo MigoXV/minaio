@@ -33,14 +33,14 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/minio/minio/internal/auth"
-	objectlock "github.com/minio/minio/internal/bucket/object/lock"
-	"github.com/minio/minio/internal/etag"
-	"github.com/minio/minio/internal/hash"
-	xhttp "github.com/minio/minio/internal/http"
-	xjwt "github.com/minio/minio/internal/jwt"
-	"github.com/minio/minio/internal/logger"
-	"github.com/minio/minio/internal/mcontext"
+	"github.com/MigoXV/minaio/internal/auth"
+	objectlock "github.com/MigoXV/minaio/internal/bucket/object/lock"
+	"github.com/MigoXV/minaio/internal/etag"
+	"github.com/MigoXV/minaio/internal/hash"
+	xhttp "github.com/MigoXV/minaio/internal/http"
+	xjwt "github.com/MigoXV/minaio/internal/jwt"
+	"github.com/MigoXV/minaio/internal/logger"
+	"github.com/MigoXV/minaio/internal/mcontext"
 	"github.com/minio/pkg/v3/policy"
 )
 

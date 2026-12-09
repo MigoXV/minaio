@@ -129,7 +129,8 @@ const checkFavicon = async (target, theme) => {
 };
 const checkBrand = async (theme) => {
   const brand = page.locator(".v2-project-brand:visible");
-  await expect(brand).toHaveText("MinIO");
+  await expect(brand).toHaveText("MinaIO");
+  await expect(page).toHaveTitle("MinaIO Console");
   const mark = brand.locator("img");
   await expect(mark).toHaveAttribute(
     "src",

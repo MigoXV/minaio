@@ -21,8 +21,8 @@ import (
 	"bytes"
 	"fmt"
 
+	"github.com/MigoXV/minaio/internal/bucket/lifecycle"
 	"github.com/google/uuid"
-	"github.com/minio/minio/internal/bucket/lifecycle"
 )
 
 const freeVersion = "free-version"

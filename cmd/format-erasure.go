@@ -26,12 +26,12 @@ import (
 	"os"
 	"sync"
 
+	"github.com/MigoXV/minaio/internal/color"
+	"github.com/MigoXV/minaio/internal/config"
+	"github.com/MigoXV/minaio/internal/config/storageclass"
+	xioutil "github.com/MigoXV/minaio/internal/ioutil"
+	"github.com/MigoXV/minaio/internal/logger"
 	"github.com/dustin/go-humanize"
-	"github.com/minio/minio/internal/color"
-	"github.com/minio/minio/internal/config"
-	"github.com/minio/minio/internal/config/storageclass"
-	xioutil "github.com/minio/minio/internal/ioutil"
-	"github.com/minio/minio/internal/logger"
 	"github.com/minio/pkg/v3/sync/errgroup"
 )
 

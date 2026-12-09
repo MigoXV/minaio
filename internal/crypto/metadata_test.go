@@ -23,7 +23,7 @@ import (
 	"encoding/hex"
 	"testing"
 
-	"github.com/minio/minio/internal/logger"
+	"github.com/MigoXV/minaio/internal/logger"
 )
 
 var isMultipartTests = []struct {

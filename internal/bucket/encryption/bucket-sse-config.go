@@ -24,8 +24,8 @@ import (
 	"net/http"
 	"strings"
 
-	"github.com/minio/minio/internal/crypto"
-	xhttp "github.com/minio/minio/internal/http"
+	"github.com/MigoXV/minaio/internal/crypto"
+	xhttp "github.com/MigoXV/minaio/internal/http"
 )
 
 const (

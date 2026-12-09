@@ -25,7 +25,7 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/minio/minio/internal/deadlineconn"
+	"github.com/MigoXV/minaio/internal/deadlineconn"
 )
 
 type acceptResult struct {

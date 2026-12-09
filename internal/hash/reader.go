@@ -27,9 +27,9 @@ import (
 	"io"
 	"net/http"
 
-	"github.com/minio/minio/internal/etag"
-	"github.com/minio/minio/internal/hash/sha256"
-	"github.com/minio/minio/internal/ioutil"
+	"github.com/MigoXV/minaio/internal/etag"
+	"github.com/MigoXV/minaio/internal/hash/sha256"
+	"github.com/MigoXV/minaio/internal/ioutil"
 )
 
 // A Reader wraps an io.Reader and computes the MD5 checksum
