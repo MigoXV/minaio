@@ -24,8 +24,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/MigoXV/minaio/internal/color"
 	"github.com/minio/madmin-go/v3/logger/log"
-	"github.com/minio/minio/internal/color"
 )
 
 // ConsoleLoggerTgt is a stringified value to represent console logging

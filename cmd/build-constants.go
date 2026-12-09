@@ -62,7 +62,10 @@ var (
 	MinioUAName = "MinIO"
 
 	// MinioBannerName - MinIO banner name for startup message.
-	MinioBannerName = "MinIO Object Storage Server"
+	MinioBannerName = "MinaIO Object Storage Server"
+
+	// MinaIO upgrades use replacement images rather than in-place updates.
+	inPlaceUpdateDisabled = true
 
 	// MinioLicense - MinIO server license.
 	MinioLicense = "GNU AGPLv3 - https://www.gnu.org/licenses/agpl-3.0.html"

@@ -45,20 +45,20 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/MigoXV/minaio/internal/auth"
+	"github.com/MigoXV/minaio/internal/dsync"
+	"github.com/MigoXV/minaio/internal/grid"
+	"github.com/MigoXV/minaio/internal/handlers"
+	xhttp "github.com/MigoXV/minaio/internal/http"
+	xioutil "github.com/MigoXV/minaio/internal/ioutil"
+	"github.com/MigoXV/minaio/internal/kms"
+	"github.com/MigoXV/minaio/internal/logger"
 	"github.com/dustin/go-humanize"
 	"github.com/klauspost/compress/zip"
 	"github.com/minio/madmin-go/v3"
 	"github.com/minio/madmin-go/v3/estream"
 	"github.com/minio/madmin-go/v3/logger/log"
 	"github.com/minio/minio-go/v7/pkg/set"
-	"github.com/minio/minio/internal/auth"
-	"github.com/minio/minio/internal/dsync"
-	"github.com/minio/minio/internal/grid"
-	"github.com/minio/minio/internal/handlers"
-	xhttp "github.com/minio/minio/internal/http"
-	xioutil "github.com/minio/minio/internal/ioutil"
-	"github.com/minio/minio/internal/kms"
-	"github.com/minio/minio/internal/logger"
 	"github.com/minio/mux"
 	xnet "github.com/minio/pkg/v3/net"
 	"github.com/minio/pkg/v3/policy"
@@ -93,7 +93,7 @@ func (a adminAPIHandlers) ServerUpdateV2Handler(w http.ResponseWriter, r *http.R
 		return
 	}
 
-	if globalInplaceUpdateDisabled {
+	if inPlaceUpdateDisabled {
 		writeErrorResponseJSON(ctx, w, errorCodes.ToAPIErr(ErrMethodNotAllowed), r.URL)
 		return
 	}
@@ -329,8 +329,8 @@ func (a adminAPIHandlers) ServerUpdateHandler(w http.ResponseWriter, r *http.Req
 		return
 	}
 
-	if globalInplaceUpdateDisabled || currentReleaseTime.IsZero() {
-		// if MINIO_UPDATE=off - inplace update is disabled, mostly in containers.
+	if inPlaceUpdateDisabled || currentReleaseTime.IsZero() {
+		// MinaIO releases are deployed by replacing the image.
 		writeErrorResponseJSON(ctx, w, errorCodes.ToAPIErr(ErrMethodNotAllowed), r.URL)
 		return
 	}

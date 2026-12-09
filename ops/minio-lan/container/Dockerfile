@@ -40,7 +40,8 @@ RUN --mount=type=cache,target=/go/pkg/mod \
     && ldflags=$(go run buildscripts/gen-ldflags.go) \
     && install -d /runtime/usr/local/bin /runtime/etc/ssl/certs /runtime/usr/share/zoneinfo/Asia \
     && go build -modfile .local/console-build.mod -mod=readonly -tags kqueue -trimpath \
-         -ldflags "$ldflags" -o /runtime/usr/local/bin/minio . \
+         -ldflags "$ldflags" -o /runtime/usr/local/bin/minaio . \
+    && ln -s minaio /runtime/usr/local/bin/minio \
     && install -m 0644 /etc/ssl/certs/ca-certificates.crt /runtime/etc/ssl/certs/ca-certificates.crt \
     && unzip -p /usr/local/go/lib/time/zoneinfo.zip Asia/Shanghai > /runtime/usr/share/zoneinfo/Asia/Shanghai \
     && printf 'minio:x:1000:1000:MinIO:/var/lib/minio:/sbin/nologin\n' > /runtime/etc/passwd \
@@ -49,11 +50,13 @@ RUN --mount=type=cache,target=/go/pkg/mod \
 FROM scratch
 
 ARG MINIO_BUILD_REVISION
-LABEL org.opencontainers.image.revision=$MINIO_BUILD_REVISION
+LABEL org.opencontainers.image.revision=$MINIO_BUILD_REVISION \
+      org.opencontainers.image.title=MinaIO \
+      org.opencontainers.image.source=https://github.com/MigoXV/minaio
 COPY --from=build /runtime/ /
 
 ENV HOME=/var/lib/minio \
     TZ=Asia/Shanghai \
     SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt
 USER 1000:1000
-ENTRYPOINT ["/usr/local/bin/minio"]
+ENTRYPOINT ["/usr/local/bin/minaio"]

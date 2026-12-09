@@ -1,6 +1,6 @@
-# MinIO Console 定制
+# MinaIO 控制台
 
-## 2026-10-28 MinIO v2 设计同步
+## 2026-10-28 MinaIO 控制台设计同步
 
 当前实现以 [MinIO v2 设计页](https://www.figma.com/design/GM2b1hNNlKvKUxanutF1kw?node-id=173-629) 为准。此前 14 / 20 / 64 / 85 / 104 开头的画板属于旧版，不能用来验收本次实现。
 
@@ -62,7 +62,7 @@ MINIO_TEST_S3=http://127.0.0.1:19100 MINIO_TEST_CONSOLE=http://127.0.0.1:19101 M
 MINIO_PREVIOUS_CONSOLE_URL=http://127.0.0.1:19001/ bash console-custom/build-candidate.sh
 ```
 
-构建绑定现有 Console `v1.7.7-0.20250905210349-2017f33b26e1`，从 Go 依赖缓存复制到 `.local/console-workspace`，应用本目录补丁与源码，再以 Yarn 4.9.4 和锁文件构建。通过 `.local/console-build.mod` 将前端静态资源嵌入 MinIO，不修改原依赖缓存或根模块依赖版本。上游版本变化时会停止，要求先复核补丁。
+构建绑定现有 Console `v1.7.7-0.20250905210349-2017f33b26e1`，从 Go 依赖缓存复制到 `.local/console-workspace`，应用本目录补丁与源码，再以 Yarn 4.9.4 和锁文件构建。通过 `.local/console-build.mod` 将前端静态资源嵌入 MinaIO，不修改原依赖缓存或根模块依赖版本。上游版本变化时会停止，要求先复核补丁。
 
 原 `minio/mds` 下载地址已不可用。此锁文件通过 `bexsoft/mds` 镜像获取**相同 Git 提交** `400914d72cb3ffa27d600e0ae1f17ece2182ec22` 的 MDS 1.1.5；没有切换到镜像的新版本。依赖及原项目许可证均保持不变。
 

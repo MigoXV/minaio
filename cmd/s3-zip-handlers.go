@@ -28,10 +28,10 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/minio/minio/internal/auth"
-	"github.com/minio/minio/internal/crypto"
-	xhttp "github.com/minio/minio/internal/http"
-	xioutil "github.com/minio/minio/internal/ioutil"
+	"github.com/MigoXV/minaio/internal/auth"
+	"github.com/MigoXV/minaio/internal/crypto"
+	xhttp "github.com/MigoXV/minaio/internal/http"
+	xioutil "github.com/MigoXV/minaio/internal/ioutil"
 	"github.com/minio/pkg/v3/policy"
 	"github.com/minio/zipindex"
 )

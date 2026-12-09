@@ -27,8 +27,8 @@ import (
 	"io"
 	"path"
 
-	"github.com/minio/minio/internal/hash/sha256"
-	"github.com/minio/minio/internal/logger"
+	"github.com/MigoXV/minaio/internal/hash/sha256"
+	"github.com/MigoXV/minaio/internal/logger"
 	"github.com/minio/sio"
 )
 
