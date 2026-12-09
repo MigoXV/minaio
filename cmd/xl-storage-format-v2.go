@@ -28,14 +28,14 @@ import (
 	"strings"
 	"time"
 
+	"github.com/MigoXV/minaio/internal/bpool"
+	"github.com/MigoXV/minaio/internal/bucket/lifecycle"
+	"github.com/MigoXV/minaio/internal/bucket/replication"
+	"github.com/MigoXV/minaio/internal/config/storageclass"
+	xhttp "github.com/MigoXV/minaio/internal/http"
 	"github.com/cespare/xxhash/v2"
 	"github.com/google/uuid"
 	jsoniter "github.com/json-iterator/go"
-	"github.com/minio/minio/internal/bpool"
-	"github.com/minio/minio/internal/bucket/lifecycle"
-	"github.com/minio/minio/internal/bucket/replication"
-	"github.com/minio/minio/internal/config/storageclass"
-	xhttp "github.com/minio/minio/internal/http"
 	"github.com/tinylib/msgp/msgp"
 )
 

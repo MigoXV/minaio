@@ -33,13 +33,13 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/MigoXV/minaio/internal/bucket/lifecycle"
+	"github.com/MigoXV/minaio/internal/bucket/object/lock"
+	"github.com/MigoXV/minaio/internal/bucket/versioning"
+	"github.com/MigoXV/minaio/internal/color"
+	"github.com/MigoXV/minaio/internal/hash"
+	xioutil "github.com/MigoXV/minaio/internal/ioutil"
 	jsoniter "github.com/json-iterator/go"
-	"github.com/minio/minio/internal/bucket/lifecycle"
-	"github.com/minio/minio/internal/bucket/object/lock"
-	"github.com/minio/minio/internal/bucket/versioning"
-	"github.com/minio/minio/internal/color"
-	"github.com/minio/minio/internal/hash"
-	xioutil "github.com/minio/minio/internal/ioutil"
 	"github.com/minio/pkg/v3/console"
 )
 

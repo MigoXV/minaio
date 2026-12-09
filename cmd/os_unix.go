@@ -28,7 +28,7 @@ import (
 	"syscall"
 	"unsafe"
 
-	"github.com/minio/minio/internal/bpool"
+	"github.com/MigoXV/minaio/internal/bpool"
 	"golang.org/x/sys/unix"
 )
 

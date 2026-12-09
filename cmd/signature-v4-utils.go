@@ -27,10 +27,10 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/minio/minio/internal/auth"
-	"github.com/minio/minio/internal/hash/sha256"
-	xhttp "github.com/minio/minio/internal/http"
-	"github.com/minio/minio/internal/logger"
+	"github.com/MigoXV/minaio/internal/auth"
+	"github.com/MigoXV/minaio/internal/hash/sha256"
+	xhttp "github.com/MigoXV/minaio/internal/http"
+	"github.com/MigoXV/minaio/internal/logger"
 	"github.com/minio/pkg/v3/policy"
 )
 

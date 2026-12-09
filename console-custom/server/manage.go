@@ -1,3 +1,5 @@
+//go:build ignore
+
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Management routes extend the version-pinned Console without exposing its Admin API.
 package api

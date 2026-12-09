@@ -4,7 +4,7 @@ import SystemManagementHeader from "./SystemManagementHeader";
 // Comparison copy follows Figma 176:642; the full original license statement
 // and FAQ remain available in LicenseConsentV2.
 const comparison: Array<[string, React.ReactNode, React.ReactNode]> = [
-  ["产品", "MinIO Object Store", "MinIO AIStor"],
+  ["产品", "MinaIO Object Store", "MinIO AIStor"],
   ["License", "GNU AGPL v3 License", "Enterprise License"],
   [
     "Intended Use",
