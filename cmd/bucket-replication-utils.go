@@ -30,10 +30,10 @@ import (
 	"sync"
 	"time"
 
+	"github.com/MigoXV/minaio/internal/bucket/replication"
+	"github.com/MigoXV/minaio/internal/crypto"
+	xhttp "github.com/MigoXV/minaio/internal/http"
 	"github.com/minio/madmin-go/v3"
-	"github.com/minio/minio/internal/bucket/replication"
-	"github.com/minio/minio/internal/crypto"
-	xhttp "github.com/minio/minio/internal/http"
 )
 
 //go:generate msgp -file=$GOFILE

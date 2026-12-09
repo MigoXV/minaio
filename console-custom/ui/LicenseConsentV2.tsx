@@ -38,7 +38,7 @@ export default function LicenseConsentV2() {
         </>
       }
     >
-      <p>MinIO is licensed under the GNU Affero General Public License v3.</p>
+      <p>MinaIO is licensed under the GNU Affero General Public License v3.</p>
       <p className="v2-description">
         Please review the license statement before continuing. Community and
         Enterprise editions have different terms and intended uses.
@@ -53,7 +53,7 @@ export default function LicenseConsentV2() {
       {faq && (
         <div className="v2-license-faq">
           <p>
-            By using this software, you acknowledge that MinIO software is
+            By using this software, you acknowledge that MinaIO software is
             licensed under the{" "}
             <a
               href="https://www.gnu.org/licenses/agpl-3.0.html"

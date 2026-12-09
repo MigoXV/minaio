@@ -25,12 +25,12 @@ import (
 	"strings"
 	"time"
 
-	"github.com/minio/minio/internal/amztime"
-	"github.com/minio/minio/internal/bucket/lifecycle"
-	"github.com/minio/minio/internal/bucket/replication"
-	"github.com/minio/minio/internal/crypto"
-	"github.com/minio/minio/internal/hash/sha256"
-	xhttp "github.com/minio/minio/internal/http"
+	"github.com/MigoXV/minaio/internal/amztime"
+	"github.com/MigoXV/minaio/internal/bucket/lifecycle"
+	"github.com/MigoXV/minaio/internal/bucket/replication"
+	"github.com/MigoXV/minaio/internal/crypto"
+	"github.com/MigoXV/minaio/internal/hash/sha256"
+	xhttp "github.com/MigoXV/minaio/internal/http"
 	"github.com/minio/pkg/v3/sync/errgroup"
 )
 

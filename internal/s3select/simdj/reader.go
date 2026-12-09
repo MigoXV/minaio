@@ -23,8 +23,8 @@ import (
 	"sync"
 	"sync/atomic"
 
-	"github.com/minio/minio/internal/s3select/json"
-	"github.com/minio/minio/internal/s3select/sql"
+	"github.com/MigoXV/minaio/internal/s3select/json"
+	"github.com/MigoXV/minaio/internal/s3select/sql"
 	"github.com/minio/simdjson-go"
 )
 

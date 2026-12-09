@@ -17,7 +17,7 @@
 
 package heal
 
-import "github.com/minio/minio/internal/config"
+import "github.com/MigoXV/minaio/internal/config"
 
 // Help template for caching feature.
 var (

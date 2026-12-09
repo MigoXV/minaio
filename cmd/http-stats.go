@@ -23,7 +23,7 @@ import (
 	"sync"
 	"sync/atomic"
 
-	xhttp "github.com/minio/minio/internal/http"
+	xhttp "github.com/MigoXV/minaio/internal/http"
 	"github.com/prometheus/client_golang/prometheus"
 )
 

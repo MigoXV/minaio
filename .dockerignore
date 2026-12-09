@@ -6,6 +6,7 @@ ops/**/.local
 ops/minio-lan/.env*
 ops/minio-lan/*.local.*
 minio
+minaio
 default.etcd
 *.gz
 *.tar.gz

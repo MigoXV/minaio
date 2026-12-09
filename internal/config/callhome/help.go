@@ -17,7 +17,7 @@
 
 package callhome
 
-import "github.com/minio/minio/internal/config"
+import "github.com/MigoXV/minaio/internal/config"
 
 var (
 	defaultHelpPostfix = func(key string) string {

@@ -19,7 +19,7 @@ export default function ProjectBrand({ className }: { className?: string }) {
         height={24}
         alt=""
       />
-      <span>MinIO</span>
+      <span>MinaIO</span>
     </div>
   );
 }
