@@ -29,12 +29,13 @@ if (!fs.existsSync(workspace)) {
 const objects = 'web-app/src/screens/Console/Buckets/ListBuckets/Objects';
 // Reset every upstream patch target; local preparation is repeatable.
 const designPatch = fs.readFileSync(path.join(custom, 'patches/figma-workspace.patch'), 'utf8');
-const patchTargets = [...designPatch.matchAll(/^--- a\/(.+)$/gm)].map(match => match[1]);
+const deletePatch = fs.readFileSync(path.join(custom, 'patches/object-delete.patch'), 'utf8');
+const patchTargets = [...(designPatch + '\n' + deletePatch).matchAll(/^--- a\/(.+)$/gm)].map(match => match[1]);
 for (const relative of new Set(['api/configure_console.go', 'web-app/src/screens/Console/Console.tsx', `${objects}/Preview/PreviewFileContent.tsx`, `${objects}/utils.ts`, ...patchTargets])) {
   fs.copyFileSync(path.join(upstream, relative), path.join(workspace, relative));
   fs.chmodSync(path.join(workspace, relative), 0o600);
 }
-for (const patch of [fs.readFileSync(path.join(custom, 'patches/audio-preview.patch'), 'utf8'), designPatch]) {
+for (const patch of [fs.readFileSync(path.join(custom, 'patches/audio-preview.patch'), 'utf8'), designPatch, deletePatch]) {
   execFileSync('git', ['apply', '--whitespace=nowarn', '-'], {
     cwd: workspace,
     env: { ...process.env, GIT_CEILING_DIRECTORIES: path.dirname(workspace) },
@@ -67,29 +68,39 @@ const managementSource = fs.readFileSync(path.join(custom, 'server/manage.go'), 
 fs.writeFileSync(path.join(workspace, 'api/manage.go'), managementSource.replace(/^\/\/go:build ignore\n\n/, ''));
 fs.copyFileSync(path.join(custom, 'appearance-init.js'), path.join(workspace, 'web-app/public/appearance-init.js'));
 fs.cpSync(path.join(custom, 'public/brand'), path.join(workspace, 'web-app/public/brand'), { recursive: true });
+for (const obsolete of ['analysisView.ts', 'analysisView.test.ts', 'Field.tsx', 'ManagementWorkspace.tsx', 'management.css', 'fields.css', 'workspacePopover.css']) {
+  fs.rmSync(path.join(workspace, 'web-app/src/custom', obsolete), { force: true });
+}
 fs.cpSync(path.join(custom, 'ui'), path.join(workspace, 'web-app/src/custom'), { recursive: true });
 fs.cpSync(path.join(custom, 'login'), path.join(workspace, 'web-app/src/screens/LoginPage'), { recursive: true });
-const consolePath = path.join(workspace, 'web-app/src/screens/Console/Console.tsx');
-let consoleSource = fs.readFileSync(consolePath, 'utf8');
-const licenseMarker = 'const License = React.lazy(() => import("./License/License"));';
-if (!consoleSource.includes(licenseMarker)) throw new Error('Console route structure changed; rebase management UI');
-consoleSource = consoleSource.replace(licenseMarker, 'const License = React.lazy(() => import("../../custom/LicenseV2"));\nconst ManagementWorkspace = React.lazy(() => import("../../custom/ManagementV2"));');
-consoleSource = consoleSource.replace('const ObjectBrowser = React.lazy(() => import("./ObjectBrowser/ObjectBrowser"));', 'const ObjectBrowser = React.lazy(() => import("../../custom/BrowserWorkspace"));');
-const routeMarker = '    {\n      component: License,';
-if (!consoleSource.includes(routeMarker)) throw new Error('Console route list changed; rebase management UI');
-consoleSource = consoleSource.replace(routeMarker, `    { component: ManagementWorkspace, path: "/manage", forceDisplay: true },\n${routeMarker}`);
-fs.writeFileSync(consolePath, consoleSource);
-// Replace only the frontend consent view; preserve its existing local consent state.
 fs.writeFileSync(path.join(workspace, 'web-app/src/screens/Console/License/LicenseConsentModal.tsx'), 'export {default} from "custom/LicenseConsentV2";\n');
+fs.rmSync(path.join(workspace, objects, 'Preview/spectrogramView.ts'), { force: true });
 for (const entry of fs.readdirSync(path.join(custom, 'src'))) {
   fs.copyFileSync(path.join(custom, 'src', entry), path.join(workspace, objects, 'Preview', entry));
 }
 const packagePath = path.join(workspace, 'web-app/package.json');
-const pkg = JSON.parse(fs.readFileSync(packagePath, 'utf8'));
-pkg.dependencies['wavesurfer.js'] = '7.10.1';
+const pkg = JSON.parse(fs.readFileSync(path.join(upstream, 'web-app/package.json'), 'utf8'));
+Object.assign(pkg.dependencies, {
+  '@eacsu/mina-ui': '0.5.0-alpha.0',
+  '@eacsu/mina-audio': '0.3.0-alpha.0',
+  '@eacsu/mina-charts': '0.5.0-alpha.1',
+  '@reduxjs/toolkit': '2.16.0',
+  'lucide-react': '0.468.0',
+  react: '19.3.1',
+  'react-dom': '19.3.1',
+  'react-redux': '9.3.1',
+  'react-copy-to-clipboard': '5.1.1',
+});
+delete pkg.devDependencies['@types/react-redux'];
+Object.assign(pkg.devDependencies, {
+  '@types/react': '19.3.3',
+  '@types/react-dom': '19.3.0',
+});
+pkg.resolutions['@types/react'] = pkg.devDependencies['@types/react'];
 pkg.dependencies['csv-parse'] = '6.1.0';
 pkg.dependencies.refractor = '4.8.1';
-pkg.dependencies['remark-gfm'] = '3.0.1';
+pkg.dependencies['react-markdown'] = '10.1.0';
+pkg.dependencies['remark-gfm'] = '4.0.1';
 // Same Git object as the original unavailable minio/mds URL, not a new fork revision.
 pkg.dependencies.mds = 'https://codeload.github.com/bexsoft/mds/tar.gz/400914d72cb3ffa27d600e0ae1f17ece2182ec22';
 fs.writeFileSync(packagePath, `${JSON.stringify(pkg, null, 2)}\n`);

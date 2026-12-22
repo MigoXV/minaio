@@ -5,6 +5,7 @@
 package api
 
 import (
+	"cmp"
 	"encoding/json"
 	"errors"
 	"io"
@@ -99,19 +100,44 @@ type overviewDrive struct {
 }
 
 type overviewNode struct {
-	Endpoint string          `json:"endpoint"`
-	Drives   []overviewDrive `json:"drives"`
+	Endpoint      string          `json:"endpoint"`
+	Drives        []overviewDrive `json:"drives"`
+	State         string          `json:"state"`
+	Version       *string         `json:"version"`
+	UptimeSeconds *int64          `json:"uptimeSeconds"`
+}
+
+// An unavailable scan must not look like an empty deployment.
+func overviewStat(mode string, value uint64, failure string) *uint64 {
+	if mode != string(madmin.ItemOnline) || failure != "" {
+		return nil
+	}
+	return &value
 }
 
 func overviewStorageNodes(servers []madmin.ServerProperties) []overviewNode {
 	nodes := make([]overviewNode, 0, len(servers))
 	for _, server := range servers {
-		if server.Endpoint == "" && len(server.Disks) == 0 {
+		if server.Endpoint == "" && server.State == "" && len(server.Disks) == 0 {
 			continue
 		}
 		node := overviewNode{
 			Endpoint: server.Endpoint,
 			Drives:   make([]overviewDrive, 0, len(server.Disks)),
+		}
+		switch madmin.ItemState(server.State) {
+		case madmin.ItemOnline, madmin.ItemInitializing, madmin.ItemOffline:
+			node.State = server.State
+		default:
+			node.State = "unknown"
+		}
+		if server.Version != "" {
+			version := server.Version
+			node.Version = &version
+		}
+		if server.Uptime >= 0 && (node.State == "online" || node.State == "initializing") {
+			uptime := server.Uptime
+			node.UptimeSeconds = &uptime
 		}
 		for _, disk := range server.Disks {
 			drive := overviewDrive{Path: disk.DrivePath, State: "unknown"}
@@ -188,9 +214,17 @@ func newManagementHandler(next http.Handler) http.Handler {
 					managementError(w, err)
 					return
 				}
+				nodes := overviewStorageNodes(info.Servers)
+				// Versions share the object scan. ServerInfo may only set Objects.Error on failure.
+				versionError := cmp.Or(info.Versions.Error, info.Objects.Error)
 				managementJSON(w, 200, map[string]interface{}{
-					"mode": info.Mode, "region": info.Region, "servers": len(info.Servers), "domain": info.Domain,
-					"storageNodes": overviewStorageNodes(info.Servers),
+					"mode": info.Mode, "region": info.Region, "servers": len(nodes), "domain": info.Domain,
+					"storageNodes":      nodes,
+					"bucketCount":       overviewStat(info.Mode, info.Buckets.Count, info.Buckets.Error),
+					"objectCount":       overviewStat(info.Mode, info.Objects.Count, info.Objects.Error),
+					"objectBytes":       overviewStat(info.Mode, info.Usage.Size, info.Usage.Error),
+					"versionCount":      overviewStat(info.Mode, info.Versions.Count, versionError),
+					"deleteMarkerCount": overviewStat(info.Mode, info.DeleteMarkers.Count, info.DeleteMarkers.Error),
 				})
 				return
 			}
@@ -496,11 +530,19 @@ func newManagementHandler(next http.Handler) http.Handler {
 						managementJSON(w, 200, map[string]string{"policy": policy})
 						return
 					}
+					if r.Method == http.MethodDelete {
+						if err := client.SetBucketPolicy(ctx, bucket, ""); err != nil {
+							managementError(w, err)
+							return
+						}
+						managementJSON(w, 200, map[string]bool{"ok": true})
+						return
+					}
 					if r.Method == http.MethodPut {
 						var input struct {
 							Policy string `json:"policy"`
 						}
-						if managementBody(r, &input) != nil || (input.Policy != "" && !json.Valid([]byte(input.Policy))) {
+						if managementBody(r, &input) != nil || !strings.HasPrefix(strings.TrimSpace(input.Policy), "{") || !json.Valid([]byte(input.Policy)) {
 							managementJSON(w, 400, map[string]string{"error": "桶策略 JSON 无效"})
 							return
 						}

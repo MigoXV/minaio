@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
+import { Button } from "@eacsu/mina-ui";
+import { Progress } from "./controls/Progress";
 import React, { useEffect, useRef, useState } from "react";
 import { Modal, bytes } from "./V2";
 import { useSelector } from "react-redux";
@@ -28,6 +30,7 @@ export default function ObjectUpload({
   const [items, setItems] = useState<Item[]>([]),
     itemsRef = useRef(items);
   itemsRef.current = items;
+  const anonymous = useSelector((s: AppState) => s.system.anonymousMode);
   const session = useSelector((s: AppState) => s.console.session);
   const allowed = getPolicyAllowedFileExtensions(
     session?.permissions || {},
@@ -89,6 +92,7 @@ export default function ObjectUpload({
           "/objects/upload?prefix=" +
           encodeURIComponent(prefix + item.key),
       );
+      if (anonymous) xhr.setRequestHeader("X-Anonymous", "1");
       xhr.withCredentials = true;
       xhr.upload.onprogress = (e) => {
         if (e.lengthComputable)
@@ -120,12 +124,11 @@ export default function ObjectUpload({
     });
     active.current.delete(item.key);
   };
-  const start = async () => {
+  const start = async (state: "error" | "queued", key?: string) => {
     if (running.current) return;
     running.current = true;
     const queue = itemsRef.current.filter(
-      (i) =>
-        i.state === "queued" || i.state === "error" || i.state === "cancelled",
+      (i) => i.state === state && (!key || i.key === key),
     );
     let index = 0;
     await Promise.all(
@@ -139,31 +142,42 @@ export default function ObjectUpload({
     running.current = false;
     if (alive.current) onDone();
   };
+  const queued = items.some((i) => i.state === "queued");
+  const failed = items.some((i) => i.state === "error");
   const uploading = items.some((i) => i.state === "sending");
   return (
     <Modal
       title={"上传到 " + bucket + (prefix ? " / " + prefix : "")}
       description="上传文件或文件夹，传输状态在当前窗口可见。"
       onClose={onClose}
-      busy={uploading}
+      explicitClose={uploading}
       footer={
         <>
-          <button className="av-button" disabled={uploading} onClick={onClose}>
+          <Button disabled={uploading} onClick={onClose}>
             取消
-          </button>
-          <button
-            className="av-button av-primary"
-            disabled={uploading}
-            onClick={items.some((i) => i.state !== "done") ? start : onClose}
+          </Button>
+          {queued && failed && !uploading && (
+            <Button onClick={() => start("queued")}>开始上传</Button>
+          )}
+          <Button
+            variant="primary"
+            disabled={uploading || !items.length}
+            onClick={
+              failed
+                ? () => start("error")
+                : queued
+                  ? () => start("queued")
+                  : onClose
+            }
           >
             {uploading
               ? "正在上传…"
-              : items.some((i) => i.state === "error")
+              : failed
                 ? "重试失败项"
-                : items.some((i) => i.state !== "done")
+                : queued
                   ? "开始上传"
                   : "完成"}
-          </button>
+          </Button>
         </>
       }
     >
@@ -181,20 +195,18 @@ export default function ObjectUpload({
         }}
       >
         <div className="v2-actions">
-          <button
-            className="av-button"
+          <Button
             disabled={uploading}
             onClick={() => fileInput.current?.click()}
           >
             上传文件
-          </button>
-          <button
-            className="av-button"
+          </Button>
+          <Button
             disabled={uploading}
             onClick={() => folderInput.current?.click()}
           >
             上传文件夹
-          </button>
+          </Button>
         </div>
       </div>
       <input
@@ -237,24 +249,35 @@ export default function ObjectUpload({
                           : "等待上传"}
                 </small>
                 {i.state === "sending" && (
-                  <progress
-                    max="100"
+                  <Progress
                     value={i.progress}
                     aria-label={i.key + " 上传进度"}
                   />
                 )}
               </span>
-              <button
-                className="v2-text-button"
-                disabled={i.state === "done"}
-                onClick={() =>
-                  i.state === "sending"
-                    ? active.current.get(i.key)?.abort()
-                    : setItems((a) => a.filter((x) => x.key !== i.key))
-                }
-              >
-                {i.state === "sending" ? "取消" : "移除"}
-              </button>
+              {i.state === "error" && (
+                <Button
+                  variant="ghost"
+                  className="mina-inline"
+                  disabled={uploading}
+                  onClick={() => start("error", i.key)}
+                >
+                  重试此文件
+                </Button>
+              )}
+              {i.state !== "done" && (
+                <Button
+                  variant="ghost"
+                  className="mina-inline"
+                  onClick={() =>
+                    i.state === "sending"
+                      ? active.current.get(i.key)?.abort()
+                      : setItems((a) => a.filter((x) => x.key !== i.key))
+                  }
+                >
+                  {i.state === "sending" ? "取消" : "移除"}
+                </Button>
+              )}
             </div>
           ))}
         </div>

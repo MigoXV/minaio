@@ -29,36 +29,37 @@ const comparison: Array<[string, React.ReactNode, React.ReactNode]> = [
 ];
 export default function LicenseV2() {
   return (
-    <main className="v2-page">
+    <main className="mina-page v2-page">
       <SystemManagementHeader
         active="license"
         description="Community and Enterprise Editions"
-      />
-      <div className="v2-table-wrap">
-        <table className="v2-table v2-license-table">
-          <colgroup>
-            <col style={{ width: "35.5%" }} />
-            <col style={{ width: "23.3%" }} />
-            <col />
-          </colgroup>
-          <thead>
-            <tr>
-              <th>项目</th>
-              <th>Community</th>
-              <th>Enterprise</th>
-            </tr>
-          </thead>
-          <tbody>
-            {comparison.map(([label, community, enterprise]) => (
-              <tr key={label}>
-                <td>{label}</td>
-                <td>{community}</td>
-                <td>{enterprise}</td>
+      >
+        <div className="v2-table-wrap">
+          <table className="v2-table v2-license-table">
+            <colgroup>
+              <col style={{ width: "35.5%" }} />
+              <col style={{ width: "23.3%" }} />
+              <col />
+            </colgroup>
+            <thead>
+              <tr>
+                <th>项目</th>
+                <th>Community</th>
+                <th>Enterprise</th>
               </tr>
-            ))}
-          </tbody>
-        </table>
-      </div>
+            </thead>
+            <tbody>
+              {comparison.map(([label, community, enterprise]) => (
+                <tr key={label}>
+                  <td>{label}</td>
+                  <td>{community}</td>
+                  <td>{enterprise}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      </SystemManagementHeader>
     </main>
   );
 }

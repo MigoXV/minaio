@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 import React from "react";
-import { Link } from "react-router-dom";
+import { Link, useNavigate } from "react-router-dom";
+import { CardAction, IconButton, ResourceCard, Tooltip } from "@eacsu/mina-ui";
+import { Database, Files, HardDrive, Settings2 } from "lucide-react";
+import { hasPermission } from "../common/SecureComponent";
 import type { Bucket } from "../api/consoleApi";
 import { bytes } from "./V2";
 
@@ -25,34 +28,52 @@ export default function BucketCard({ bucket }: { bucket: Bucket }) {
             : bucket.rw_access?.write
               ? "可写"
               : "访问权限未知");
+  const navigate = useNavigate();
+  const config = hasPermission(
+    bucket.name,
+    ["s3:GetBucketPolicy", "s3:GetBucketVersioning"],
+    true,
+  );
+  const stats = [];
+  if (bucket.objects !== undefined)
+    stats.push({
+      icon: <Files />,
+      value: bucket.objects.toLocaleString("zh-CN") + " 个对象",
+      label: "对象数量",
+    });
+  if (bucket.size !== undefined)
+    stats.push({
+      icon: <HardDrive />,
+      value: bytes(bucket.size),
+      label: "已用容量",
+    });
   return (
-    <article className="v2-bucket-card">
-      <Link className="v2-bucket-name v2-text-button" to={path}>
-        {bucket.name}
-      </Link>
-      <Link
-        className="av-button av-ghost v2-bucket-config"
-        to={"/manage/buckets/" + name}
-      >
-        查看配置
-      </Link>
-      <div className="v2-bucket-summary">
-        {bucket.objects !== undefined && (
-          <span>
-            <strong>{bucket.objects}</strong> 个对象
-          </span>
-        )}
-        {bucket.size !== undefined && <span>{bytes(bucket.size)}</span>}
-        {bucket.objects === undefined &&
-          bucket.size === undefined &&
-          "暂无对象统计"}
-      </div>
-      <span className="v2-bucket-status">
-        {access} · {versioning}
-      </span>
-      <Link className="av-button v2-bucket-browse" to={path}>
-        浏览对象
-      </Link>
-    </article>
+    <ResourceCard
+      title={bucket.name}
+      leading={<Database aria-hidden />}
+      renderAction={(title) => (
+        <CardAction asChild>
+          <Link to={path}>{title}</Link>
+        </CardAction>
+      )}
+      actions={
+        config && (
+          <Tooltip
+            content="查看配置"
+            trigger={
+              <IconButton
+                label={"配置 " + bucket.name}
+                onClick={() => navigate("/manage/buckets/" + name)}
+              >
+                <Settings2 />
+              </IconButton>
+            }
+          />
+        )
+      }
+      meta={[access, versioning]}
+      stats={stats}
+      trailing={stats.length ? undefined : "暂无对象统计"}
+    />
   );
 }

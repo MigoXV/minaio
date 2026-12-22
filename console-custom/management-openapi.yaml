@@ -27,7 +27,12 @@ components:
       type: object
       required: [mode, region, servers, domain, storageNodes]
       properties:
-        mode: { type: string }
+        mode: { type: string, description: Server status reported by MinIO }
+        bucketCount: { $ref: '#/components/schemas/OverviewStatistic' }
+        objectCount: { $ref: '#/components/schemas/OverviewStatistic' }
+        objectBytes: { $ref: '#/components/schemas/OverviewStatistic' }
+        versionCount: { $ref: '#/components/schemas/OverviewStatistic' }
+        deleteMarkerCount: { $ref: '#/components/schemas/OverviewStatistic' }
         region: { type: string }
         servers: { type: integer, minimum: 0 }
         domain:
@@ -41,9 +46,18 @@ components:
             required: [endpoint, drives]
             properties:
               endpoint: { type: string }
+              state: { type: string, enum: [online, initializing, offline, unknown] }
+              version: { type: string, nullable: true }
+              uptimeSeconds: { type: integer, format: int64, minimum: 0, nullable: true }
               drives:
                 type: array
                 items: { $ref: '#/components/schemas/OverviewDrive' }
+    OverviewStatistic:
+      type: integer
+      format: int64
+      minimum: 0
+      nullable: true
+      description: Last background scan result. May lag writes. Null during initialization or on a scan error.
     OverviewDrive:
       type: object
       required: [path, state, capacity]
@@ -273,7 +287,21 @@ paths:
         '200': { description: Policy JSON as string }
         default: { $ref: '#/components/responses/Failed' }
     put:
-      summary: Set bucket policy; empty string removes it
+      summary: Save a non-empty bucket policy
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [policy]
+              properties:
+                policy: { type: string, minLength: 2, description: Serialized JSON object }
+      responses:
+        '200': { description: Saved }
+        default: { $ref: '#/components/responses/Failed' }
+    delete:
+      summary: Remove the bucket policy
       responses:
         '200': { description: Saved }
         default: { $ref: '#/components/responses/Failed' }

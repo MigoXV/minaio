@@ -1,17 +1,20 @@
-.v2-preview-layer {
+/* Keep Mina UI's mask inside the workspace so the top bar stays usable. */
+.mi-modal-mask.v2-preview-layer {
   position: absolute;
   z-index: 2;
-  inset: 0;
+}
+
+.v2-preview-layer {
   display: grid;
   grid-template: minmax(0, 1fr) / minmax(0, 1fr);
   justify-items: center;
   align-items: start;
   padding: clamp(32px, 9dvh, 80px) 32px 24px;
-  background: color-mix(in srgb, var(--bg-secondary) 18%, transparent);
 }
 
 .v2-preview {
   position: relative;
+  outline: none;
   display: flex;
   flex-direction: column;
   box-sizing: border-box;
@@ -23,10 +26,10 @@
   margin: 0;
   padding: 0;
   overflow: hidden;
-  border: 1px solid var(--border-strong);
-  border-radius: 8px;
-  background: var(--surface);
-  color: var(--text-primary);
+  border: 1px solid var(--mi-border-strong);
+  border-radius: var(--mi-av-radius-lg);
+  background: var(--mi-bg-primary);
+  color: var(--mi-text-primary);
   container: object-preview / inline-size;
 }
 
@@ -64,7 +67,7 @@
   border-inline-end: 1px solid var(--border);
 }
 
-.v2-preview-header .av-button {
+.v2-preview-header .mi-button {
   min-width: 36px;
   min-height: 36px;
   height: 36px;
@@ -72,12 +75,12 @@
   white-space: nowrap;
 }
 
-.v2-preview-navigation .av-button:disabled {
+.v2-preview-navigation .mi-button:disabled {
   background: transparent;
   color: var(--text-tertiary);
 }
 
-.v2-preview-navigation button:first-child .v2-icon {
+.v2-preview-navigation button:first-child svg {
   transform: rotate(180deg);
 }
 
@@ -121,19 +124,6 @@
   margin: 0;
 }
 
-.v2-preview .v2-audio .v2-transport {
-  height: auto;
-  flex-wrap: wrap;
-  gap: 8px 12px;
-}
-
-@container object-preview (max-width: 780px) {
-  .v2-preview .v2-audio.av-expanded .av-analysis-grid {
-    grid-template-columns: minmax(0, 1fr);
-    gap: 16px;
-  }
-}
-
 @container object-preview (max-width: 380px) {
   .v2-preview-header {
     grid-template-columns: minmax(0, 1fr) auto;
@@ -159,7 +149,7 @@
     padding: 6px 8px 6px 12px;
   }
 
-  .v2-preview-header .av-button {
+  .v2-preview-header .mi-button {
     min-width: 40px;
     min-height: 40px;
     height: 40px;

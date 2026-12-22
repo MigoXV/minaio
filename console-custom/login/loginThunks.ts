@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 import { createAsyncThunk } from "@reduxjs/toolkit";
 import { AppState } from "../../store";
-import { setDarkMode, userLogged } from "../../systemSlice";
+import { setDarkMode, setSnackBarMessage, userLogged } from "../../systemSlice";
 import { setNavigateTo } from "./loginSlice";
 import { getTargetPath } from "./Login";
 import { api } from "api";
@@ -17,6 +17,8 @@ export const doLoginAsync = createAsyncThunk<
     const { accessKey, secretKey } = getState().login;
     try {
       await api.login.login({ accessKey, secretKey });
+      // Discard the pre-login session check error before ConsoleEntry mounts.
+      dispatch(setSnackBarMessage(""));
       dispatch(userLogged(true));
       localStorage.setItem("userLoggedIn", accessKey);
       dispatch(

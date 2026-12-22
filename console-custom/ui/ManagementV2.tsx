@@ -1,4 +1,14 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
+import { Form, JsonEditor } from "custom/controls/Forms";
+import {
+  ConfirmDialog,
+  Tabs,
+  Button,
+  Input,
+  SearchInput,
+  Checkbox,
+  Select,
+} from "@eacsu/mina-ui";
 import {
   accessNavigation,
   availableAccessNavigation,
@@ -7,17 +17,22 @@ import SystemManagementHeader from "./SystemManagementHeader";
 import React, { useEffect, useState, useRef } from "react";
 import { useLocation, useNavigate } from "react-router-dom";
 import { api } from "../api";
+import { useLeaveGuard } from "./managementHistory";
 import { hasPermission } from "../common/SecureComponent";
 import { PageHeader, Modal, State, FieldLabel, errorMessage } from "./V2";
 import WorkspacePopover from "./WorkspacePopover";
-import OverviewStorage, { type StorageNode } from "./OverviewStorage";
+
+import SystemOverview from "./SystemOverview";
+import type { Overview } from "./overview";
 export async function manage<T = any>(
   path: string,
   method = "GET",
   body?: unknown,
+  signal?: AbortSignal,
 ): Promise<T> {
   const r = await fetch("/api/v1/manage" + path, {
     method,
+    signal,
     credentials: "same-origin",
     cache: "no-store",
     headers:
@@ -48,7 +63,6 @@ const configNames: Record<string, string> = {
   audit_webhook: "Webhook 审计目标",
 };
 const areas: Record<string, [string, string]> = {
-  overview: ["系统管理", "查看当前实例的运行状态。"],
   buckets: ["存储桶配置", "选择存储桶，查看访问策略与版本控制。"],
   users: ["用户管理", "管理本地账户、启停状态和策略关联。"],
   groups: ["用户组", "通过用户组集中管理成员与策略。"],
@@ -63,18 +77,15 @@ const status = (s: string) =>
       ? "已停用"
       : s || "—";
 type Dialog = { kind: string; title: string; item?: any; description?: string };
-type Overview = {
-  mode: string;
-  servers: number;
-  region: string;
-  storageNodes?: StorageNode[];
-};
+const readOverview = (signal: AbortSignal) =>
+  manage<Overview>("/overview", "GET", undefined, signal);
 
 export default function ManagementV2() {
   const { pathname } = useLocation();
   const [, area = "overview", rawName = ""] = pathname
     .replace(/^\/manage/, "")
     .split("/");
+  if (area === "overview") return <SystemOverview read={readOverview} />;
   return (
     <ManagementArea
       key={pathname}
@@ -92,10 +103,6 @@ function ManagementArea({ area, name }: { area: string; name: string }) {
     [denied, setDenied] = useState(false),
     [loading, setLoading] = useState(true),
     [revision, setRevision] = useState(0);
-  const [overview, setOverview] = useState<{
-    data: Overview;
-    updatedAt: number;
-  } | null>(null);
   const [filter, setFilter] = useState("");
   const [dialog, setDialog] = useState<Dialog | null>(null),
     [form, setForm] = useState<Record<string, string>>({}),
@@ -103,15 +110,31 @@ function ManagementArea({ area, name }: { area: string; name: string }) {
     [dialogNotice, setDialogNotice] = useState(""),
     [busy, setBusy] = useState(false),
     [notice, setNotice] = useState("");
+  const [savedPolicy, setSavedPolicy] = useState("");
+  const [policyError, setPolicyError] = useState("");
+  const [copyStatus, setCopyStatus] = useState<Record<string, string>>({});
   const [policy, setPolicy] = useState(""),
     [version, setVersion] = useState(""),
     [tab, setTab] = useState("policy");
   const [options, setOptions] = useState<string[]>([]),
     [members, setMembers] = useState<string[]>([]),
     [secret, setSecret] = useState<any>(null);
+  const [associations, setAssociations] = useState<string[]>([]);
+  const [memberFilter, setMemberFilter] = useState("");
+  const [originalJson, setOriginalJson] = useState("");
   const epoch = useRef(0);
+  const policyDirty = policy !== savedPolicy;
+  const editorDirty =
+    dialog?.kind === "policy" &&
+    ((form.json ?? "") !== originalJson || (!dialog.item && !!form.name));
+  const unsaved = policyDirty || editorDirty || !!secret;
+  const blocker = useLeaveGuard(unsaved);
+  const [discard, setDiscard] = useState(false);
+  const leaving = useRef(false);
   const can = (scope: string, resource = "*") =>
     hasPermission(resource, [scope]);
+  const policyReadonly = (item?: string) =>
+    !!item && (builtIn.has(item) || !can("admin:CreatePolicy"));
   const reload = () => setRevision((v) => v + 1),
     go = (a: string, n = "") =>
       navigate("/manage/" + a + (n ? "/" + encodeURIComponent(n) : ""));
@@ -125,10 +148,7 @@ function ManagementArea({ area, name }: { area: string; name: string }) {
     setSecret(null);
     (async () => {
       try {
-        if (area === "overview") {
-          const data = await manage<Overview>("/overview");
-          if (alive) setOverview({ data, updatedAt: Date.now() });
-        } else if (area === "config") {
+        if (area === "config") {
           const data = await manage(
             "/config/" + encodeURIComponent(name || "api"),
           );
@@ -142,7 +162,9 @@ function ManagementArea({ area, name }: { area: string; name: string }) {
               manage("/buckets/" + encodeURIComponent(name) + "/versioning"),
             ]);
             if (alive) {
+              setSavedPolicy(p.policy || "");
               setPolicy(p.policy || "");
+              setPolicyError("");
               setVersion(v.status || "");
             }
           }
@@ -161,7 +183,6 @@ function ManagementArea({ area, name }: { area: string; name: string }) {
           const status = (e as { status?: number }).status;
           setError(errorMessage(e));
           setDenied(status === 403);
-          if (status === 401 || status === 403) setOverview(null);
         }
       } finally {
         if (alive) setLoading(false);
@@ -174,6 +195,15 @@ function ManagementArea({ area, name }: { area: string; name: string }) {
   const open = async (d: Dialog, initial: Record<string, string> = {}) => {
     const id = ++epoch.current;
     setDialog(d);
+    setCopyStatus({});
+    setMemberFilter("");
+    setOriginalJson(initial.json || "");
+    setAssociations(
+      d.item?.policy
+        ?.split(",")
+        .map((s: string) => s.trim())
+        .filter(Boolean) || [],
+    );
     setForm(
       d.kind === "association"
         ? { policy: d.item?.policy?.split(",")[0] || "", ...initial }
@@ -190,13 +220,18 @@ function ManagementArea({ area, name }: { area: string; name: string }) {
       }
       if (d.kind === "policy" && d.item) {
         const p = await manage("/policies/" + encodeURIComponent(d.item));
-        if (id === epoch.current)
-          setForm({ name: d.item, json: JSON.stringify(p, null, 2) });
+        if (id === epoch.current) {
+          const json = JSON.stringify(p, null, 2);
+          setForm({ name: d.item, json });
+          setOriginalJson(json);
+        }
       }
-      if (d.kind === "add-member") {
+      if (d.kind === "group" || d.kind === "add-member") {
         const u = await manage<any[]>("/users");
         if (id === epoch.current)
-          setOptions(u.map((x) => x.name).filter((x) => !members.includes(x)));
+          setOptions(
+            u.map((x) => x.name).filter((x) => !d.item?.members?.includes(x)),
+          );
       }
     } catch (e) {
       if (id === epoch.current) setDialogError(errorMessage(e));
@@ -206,6 +241,19 @@ function ManagementArea({ area, name }: { area: string; name: string }) {
     epoch.current++;
     setDialog(null);
     setDialogError("");
+    setForm({});
+  };
+  const dismiss = () => {
+    if (busy || secret) return;
+    if (editorDirty) return setDiscard(true);
+    close();
+    if (
+      dialog &&
+      ["association", "members", "remove-member", "add-member"].includes(
+        dialog.kind,
+      )
+    )
+      reload();
   };
   const change = (key: string, value: string) =>
     setForm((f) => ({ ...f, [key]: value }));
@@ -215,6 +263,7 @@ function ManagementArea({ area, name }: { area: string; name: string }) {
   ) => {
     if (busy) return;
     setBusy(true);
+    setDialogNotice("");
     setDialogError("");
     setNotice("");
     try {
@@ -238,8 +287,7 @@ function ManagementArea({ area, name }: { area: string; name: string }) {
     required = true,
   ) => (
     <FieldLabel label={label}>
-      <input
-        className="av-field"
+      <Input
         type={type}
         autoComplete={type === "password" ? "new-password" : "off"}
         required={required}
@@ -266,42 +314,65 @@ function ManagementArea({ area, name }: { area: string; name: string }) {
     </FieldLabel>
   );
   const action = (text: string, onClick: () => void, disabled = false) => (
-    <button
+    <Button
       type="button"
-      className="v2-text-button"
+      variant="ghost"
+      className={
+        "mina-inline" +
+        (/^(移除|删除|停用|撤销)/.test(text) ? " v2-danger-text" : "")
+      }
       disabled={disabled}
       onClick={onClick}
     >
       {text}
-    </button>
+    </Button>
   );
   const isAccess = accessNavigation.some((item) => item.area === area);
+  const visibleTabs = isAccess ? availableAccessNavigation() : [];
+  // A direct URL can point at a tab hidden by permissions. Render the API
+  // response outside Tabs so a denied request still has a visible error.
+  const hasActiveTab = visibleTabs.some((item) => item.area === area);
   const visibleRows = rows.filter((row) =>
     String(row.name || row.accessKey || row)
       .toLocaleLowerCase()
       .includes(filter.trim().toLocaleLowerCase()),
   );
-  const recordActions = (name: string, children: React.ReactNode) => (
-    <>
-      <div className="v2-actions v2-record-desktop-actions">{children}</div>
-      <WorkspacePopover
-        className="av-button av-ghost v2-record-menu"
-        label={"管理 " + name}
-        align="end"
-        trigger="管理"
-      >
-        {children}
-      </WorkspacePopover>
-    </>
-  );
+  const recordActions = (
+    name: string,
+    children: React.ReactElement<{ children: React.ReactNode }>,
+  ) => {
+    const [primary, ...rest] = React.Children.toArray(children.props.children);
+    return (
+      <>
+        <div className="v2-actions v2-record-desktop-actions">{children}</div>
+        <div className="v2-record-mobile-actions">
+          {primary}
+          {rest.length > 0 && (
+            <WorkspacePopover
+              className="v2-record-menu"
+              label={"管理 " + name}
+              trigger="更多"
+            >
+              {rest}
+            </WorkspacePopover>
+          )}
+        </div>
+      </>
+    );
+  };
   const table = (
     heads: string[],
     data: React.ReactNode,
     widths?: Array<string | number | undefined>,
+    memberTable = false,
   ) => (
     <div className="v2-table-wrap">
       <table
-        className={"v2-table" + (isAccess ? " v2-management-records" : "")}
+        className={
+          memberTable
+            ? "v2-table v2-member-table"
+            : "v2-table" + (isAccess ? " v2-management-records" : "")
+        }
         role="table"
         style={
           {
@@ -317,7 +388,9 @@ function ManagementArea({ area, name }: { area: string; name: string }) {
         <thead>
           <tr>
             {heads.map((h) => (
-              <th key={h}>{h}</th>
+              <th key={h} scope="col">
+                {h}
+              </th>
             ))}
           </tr>
         </thead>
@@ -333,7 +406,9 @@ function ManagementArea({ area, name }: { area: string; name: string }) {
         ? ["创建组", "group"]
         : area === "keys" && can("admin:CreateServiceAccount")
           ? ["生成密钥", "key"]
-          : null;
+          : area === "policies" && can("admin:CreatePolicy")
+            ? ["创建策略", "policy"]
+            : null;
   const submit = () => {
     if (!dialog) return;
     const d = dialog,
@@ -343,11 +418,11 @@ function ManagementArea({ area, name }: { area: string; name: string }) {
       return mutate(() =>
         manage("/users", "POST", { name: form.name, password: form.password }),
       );
-    if (d.kind === "group")
+    if (d.kind === "group" && members.length)
       return mutate(() =>
         manage("/groups", "POST", {
           name: form.name,
-          members: (form.members || "").split(/[,，\s]+/).filter(Boolean),
+          members,
         }),
       );
     if (d.kind === "key")
@@ -362,15 +437,20 @@ function ManagementArea({ area, name }: { area: string; name: string }) {
           setDialog({ kind: "secret", title: "访问密钥已创建" });
           setRows((a) => [
             ...a,
-            { ...r, name: form.name, accountStatus: "on" },
+            { accessKey: r.accessKey, name: form.name, accountStatus: "on" },
           ]);
         },
       );
     if (d.kind === "association") return;
     if (d.kind === "policy") {
+      if (policyReadonly(i) || !form.name) return;
+      if (!i && (builtIn.has(form.name) || rows.includes(form.name)))
+        return setDialogError("策略名称已存在，请使用其他名称。");
       let body;
       try {
         body = JSON.parse(form.json);
+        if (!body || Array.isArray(body) || typeof body !== "object")
+          throw Error();
       } catch {
         setDialogError("JSON 格式不正确，请检查后重试。");
         return;
@@ -379,25 +459,30 @@ function ManagementArea({ area, name }: { area: string; name: string }) {
         manage("/policies/" + encodeURIComponent(form.name), "PUT", body),
       );
     }
-    if (d.kind === "confirm")
-      return mutate(() => manage(i.path, i.method, i.body));
     if (d.kind === "add-member")
       return mutate(
         () =>
           manage("/groups/" + n, "PUT", { member: form.member, remove: false }),
         async () => {
-          setMembers((m) => [...m, form.member]);
-          setDialog({ kind: "members", title: "用户组 · " + i.name, item: i });
-          setNotice("已添加成员");
+          const next = [...members, form.member];
+          setMembers(next);
+          setDialog({
+            kind: "members",
+            title: i.name,
+            item: { ...i, members: next },
+          });
+          setDialogNotice("已添加成员");
+          setForm({});
         },
       );
-    if (d.kind === "remove-member")
+    if (d.kind === "remove-member" && members.includes(form.member))
       return mutate(
         () =>
           manage("/groups/" + n, "PUT", { member: form.member, remove: true }),
         () => {
           const next = members.filter((m) => m !== form.member);
           setMembers(next);
+          setDialogNotice("已移除成员");
           setDialog({
             kind: "members",
             title: i.name,
@@ -407,12 +492,26 @@ function ManagementArea({ area, name }: { area: string; name: string }) {
         },
       );
     if (d.kind === "version")
-      return mutate(() =>
-        manage("/buckets/" + encodeURIComponent(name) + "/versioning", "PUT", {
-          status: form.status,
-        }),
+      return mutate(
+        () =>
+          manage(
+            "/buckets/" + encodeURIComponent(name) + "/versioning",
+            "PUT",
+            {
+              status: form.status,
+            },
+          ),
+        () => {
+          setVersion(form.status);
+          close();
+          setNotice("版本控制已更新");
+        },
       );
-    if (d.kind === "bucket-policy") {
+    if (d.kind === "remove-policy")
+      return mutate(() =>
+        manage("/buckets/" + encodeURIComponent(name) + "/policy", "DELETE"),
+      );
+    if (d.kind === "bucket-policy" && form.json?.trim()) {
       try {
         if (form.json) JSON.parse(form.json);
       } catch {
@@ -421,7 +520,7 @@ function ManagementArea({ area, name }: { area: string; name: string }) {
       }
       return mutate(() =>
         manage("/buckets/" + encodeURIComponent(name) + "/policy", "PUT", {
-          policy: form.json || "",
+          policy: form.json,
         }),
       );
     }
@@ -434,60 +533,71 @@ function ManagementArea({ area, name }: { area: string; name: string }) {
     body?: unknown,
   ) =>
     open({ kind: "confirm", title, description, item: { path, method, body } });
+  const checkDraft = (mode: "save" | "preview" | "format") => {
+    try {
+      const parsed = JSON.parse(policy);
+      if (!parsed || Array.isArray(parsed) || typeof parsed !== "object")
+        throw Error();
+      const json = JSON.stringify(parsed, null, 2);
+      setPolicyError("");
+      if (mode === "format") return setPolicy(json);
+      if (mode === "preview")
+        return open({ kind: "preview-policy", title: "预览 JSON" }, { json });
+      return open(
+        {
+          kind: "bucket-policy",
+          title: "保存访问策略",
+          description: name + " · 请核对资源与权限。",
+        },
+        { json },
+      );
+    } catch {
+      setPolicyError("策略必须是有效的 JSON 对象。请检查后重试。");
+    }
+  };
+  const destructive =
+    dialog &&
+    (["remove-member", "remove-policy"].includes(dialog.kind) ||
+      (dialog.kind === "confirm" && /^(删除|撤销|停用)/.test(dialog.title)));
   const footer =
     dialog?.kind === "secret" ? (
-      <button
-        className="av-button av-primary"
+      <Button
+        variant="primary"
         onClick={() => {
           setSecret(null);
           close();
         }}
       >
         已保存，关闭
-      </button>
+      </Button>
     ) : ["members", "association", "preview-policy"].includes(
         dialog?.kind || "",
       ) ||
-      (dialog?.kind === "policy" && builtIn.has(dialog.item)) ? (
-      <>
-        <button className="av-button" onClick={close}>
-          取消
-        </button>
-        <button
-          className="av-button av-primary"
-          onClick={() => {
-            close();
-            if (dialog?.kind !== "preview-policy") reload();
-          }}
-        >
-          {dialog?.kind === "association" ? "完成" : "关闭"}
-        </button>
-      </>
+      (dialog?.kind === "policy" && policyReadonly(dialog.item)) ? (
+      <Button variant="primary" disabled={busy} onClick={dismiss}>
+        关闭
+      </Button>
     ) : (
       <>
-        <button className="av-button" disabled={busy} onClick={close}>
+        <Button disabled={busy} onClick={dismiss}>
           取消
-        </button>
-        <button
+        </Button>
+        <Button
           type="submit"
           form="v2-management-form"
-          className="av-button av-primary"
+          variant={destructive ? "secondary" : "primary"}
+          data-tone={destructive ? "danger" : undefined}
           disabled={
-            busy || (dialog?.kind === "policy" && builtIn.has(dialog.item))
+            busy ||
+            (dialog?.kind === "policy" &&
+              (policyReadonly(dialog.item) || !form.json?.trim())) ||
+            (dialog?.kind === "group" && !members.length)
           }
         >
           {busy
             ? "正在保存…"
-            : dialog?.kind === "confirm"
-              ? /^删除/.test(dialog.title)
-                ? "确认删除"
-                : /^停用/.test(dialog.title)
-                  ? "确认停用"
-                  : /^启用/.test(dialog.title)
-                    ? "确认启用"
-                    : /^撤销/.test(dialog.title)
-                      ? "确认撤销"
-                      : "确认"
+            : dialog?.kind === "remove-policy"
+              ? "确认移除"
               : dialog?.kind === "user"
                 ? "创建用户"
                 : dialog?.kind === "group"
@@ -502,117 +612,61 @@ function ManagementArea({ area, name }: { area: string; name: string }) {
                           ? "移除成员"
                           : dialog?.kind === "version"
                             ? form.status === "Enabled"
-                              ? "启用版本控制"
+                              ? version === "Suspended"
+                                ? "恢复版本控制"
+                                : "启用版本控制"
                               : "暂停版本控制"
                             : "保存"}
-        </button>
+        </Button>
       </>
     );
-  const system = area === "overview" || area === "config";
-  const { state } = useLocation();
-  const bucketContext =
-    typeof state?.bucketContext === "string" ? state.bucketContext : "";
   const refreshAction = (
-    <button
-      className={
-        "av-button v2-refresh " +
-        (isAccess && area !== "policies" ? "av-ghost" : "")
-      }
-      onClick={reload}
-      disabled={loading || busy}
-    >
-      {overview && loading ? "刷新中" : "刷新"}
-    </button>
+    <Button className="v2-refresh" onClick={reload} disabled={loading || busy}>
+      刷新
+    </Button>
   );
   const actions = (
     <>
-      {area === "overview" && (
-        <>
-          <button
-            className="av-button v2-bucket-shortcut"
-            onClick={() =>
-              navigate(
-                "/manage/buckets" + (bucketContext ? "/" + bucketContext : ""),
-              )
-            }
-          >
-            存储桶配置
-          </button>
-          <button
-            className="av-button v2-access-shortcut"
-            onClick={() => go(availableAccessNavigation()[0].area)}
-          >
-            访问管理
-          </button>
-        </>
-      )}
       {area === "buckets" && name ? (
-        <button
-          className="av-button"
-          onClick={() => navigate("/browser/" + encodeURIComponent(name))}
+        <Button
+          onClick={() => {
+            navigate("/browser/" + encodeURIComponent(name));
+          }}
         >
           浏览对象
-        </button>
+        </Button>
       ) : (
         refreshAction
       )}
       {create && (
-        <button
-          className="av-button av-primary v2-access-create"
-          onClick={() => open({ kind: create[1], title: create[0] })}
+        <Button
+          variant="primary"
+          className="v2-access-create"
+          onClick={() =>
+            open(
+              { kind: create[1], title: create[0] },
+              create[1] === "policy"
+                ? {
+                    json: JSON.stringify(
+                      { Version: "2012-10-17", Statement: [] },
+                      null,
+                      2,
+                    ),
+                  }
+                : {},
+            )
+          }
         >
           {create[0]}
-        </button>
+        </Button>
       )}
     </>
   );
-  return (
-    <main
-      className={"v2-page v2-management v2-management-" + area}
-      aria-label="MinIO 管理工作区"
-    >
-      {system ? (
-        <SystemManagementHeader
-          active={area}
-          description={areas[area][1]}
-          actions={actions}
-        />
-      ) : (
-        <PageHeader
-          title={
-            area === "buckets" && name ? name : areas[area]?.[0] || "管理工作区"
-          }
-          description={
-            area === "buckets" && name
-              ? "存储桶配置 · " +
-                (policy ? "已设置访问策略" : "当前访问权限为私有")
-              : areas[area]?.[1]
-          }
-          actions={actions}
-        />
-      )}
-      {isAccess && (
-        <div
-          className="v2-tabs v2-access-tabs"
-          role="tablist"
-          aria-label="访问管理"
-        >
-          {availableAccessNavigation().map(({ area: target, label }) => (
-            <button
-              key={target}
-              role="tab"
-              aria-selected={area === target}
-              onClick={() => go(target)}
-            >
-              <span>{target === "groups" ? "组" : label}</span>
-            </button>
-          ))}
-        </div>
-      )}
+  const contents = (
+    <>
       {isAccess && !error && (
         <div className="v2-toolbar v2-record-filter">
-          <input
-            className="av-field"
+          <SearchInput
             aria-label={"筛选" + areas[area][0]}
             placeholder={"筛选" + areas[area][0]}
             value={filter}
@@ -626,19 +680,13 @@ function ManagementArea({ area, name }: { area: string; name: string }) {
           {notice}
         </p>
       )}
-      {loading && !overview ? (
+      {loading ? (
         <State title="正在加载…">请稍候。</State>
-      ) : error && !overview ? (
+      ) : error ? (
         <State
           title={denied ? "没有访问权限" : "无法加载内容"}
           error
-          action={
-            !denied && (
-              <button className="av-button" onClick={reload}>
-                重试
-              </button>
-            )
-          }
+          action={!denied && <Button onClick={reload}>重试</Button>}
         >
           {denied
             ? "当前账户无权访问此管理功能。请联系管理员检查权限。"
@@ -646,36 +694,6 @@ function ManagementArea({ area, name }: { area: string; name: string }) {
         </State>
       ) : (
         <>
-          {overview && (
-            <>
-              <div className="v2-overview-status">
-                <h2>运行状态</h2>
-                <dl className="v2-overview-status-list">
-                  <div>
-                    <dt>运行模式</dt>
-                    <dd>{overview.data.mode || "—"}</dd>
-                  </div>
-                  <div>
-                    <dt>节点数</dt>
-                    <dd>{overview.data.servers ?? "—"}</dd>
-                  </div>
-                  <div>
-                    <dt>区域</dt>
-                    <dd>{overview.data.region || "默认"}</dd>
-                  </div>
-                  <div>
-                    <dt>服务</dt>
-                    <dd>运行中</dd>
-                  </div>
-                </dl>
-              </div>
-              <OverviewStorage
-                nodes={overview.data.storageNodes ?? []}
-                updatedAt={overview.updatedAt}
-                refreshFailed={Boolean(error)}
-              />
-            </>
-          )}
           {area === "users" &&
             table(
               ["用户名", "状态", "策略", "来源", "操作"],
@@ -778,7 +796,9 @@ function ManagementArea({ area, name }: { area: string; name: string }) {
                           g.status === "enabled" ? "停用组" : "启用组",
                           () =>
                             confirm(
-                              g.status === "enabled" ? "停用组" : "启用组",
+                              (g.status === "enabled" ? "停用 " : "启用 ") +
+                                g.name +
+                                "？",
                               "更改组状态将影响该组成员获得的权限。",
                               "/groups/" + encodeURIComponent(g.name),
                               "PUT",
@@ -815,7 +835,7 @@ function ManagementArea({ area, name }: { area: string; name: string }) {
                         p,
                         <>
                           {action(
-                            builtIn.has(p) ? "查看 JSON" : "编辑 JSON",
+                            policyReadonly(p) ? "查看 JSON" : "编辑 JSON",
                             () =>
                               open({
                                 kind: "policy",
@@ -848,15 +868,6 @@ function ManagementArea({ area, name }: { area: string; name: string }) {
                 <span>
                   内置策略只读；自定义策略的资源 ARN 与动作请在保存前核对。
                 </span>
-                {can("admin:CreatePolicy") &&
-                  action("创建策略", () =>
-                    open(
-                      { kind: "policy", title: "创建策略" },
-                      {
-                        json: '{\n  "Version": "2012-10-17",\n  "Statement": []\n}',
-                      },
-                    ),
-                  )}
               </p>
             </>
           )}
@@ -929,14 +940,14 @@ function ManagementArea({ area, name }: { area: string; name: string }) {
             <div className="v2-split">
               <div className="v2-subnav">
                 {Object.entries(configNames).map(([key, label]) => (
-                  <button
+                  <Button
                     key={key}
                     aria-current={(name || "api") === key ? "page" : undefined}
                     onClick={() => go("config", key)}
                   >
                     {key}
                     <small>{label}</small>
-                  </button>
+                  </Button>
                 ))}
               </div>
               <div>
@@ -979,443 +990,666 @@ function ManagementArea({ area, name }: { area: string; name: string }) {
             )}
           {area === "buckets" && name && (
             <>
-              <div className="v2-tabs" role="tablist" aria-label="存储桶配置">
-                <button
-                  role="tab"
-                  aria-selected={tab === "policy"}
-                  onClick={() => {
-                    setTab("policy");
-                    document
-                      .getElementById("bucket-policy-section")
-                      ?.scrollIntoView({ block: "nearest" });
-                  }}
-                >
-                  访问策略
-                </button>
-                <button
-                  role="tab"
-                  aria-selected={tab === "version"}
-                  onClick={() => {
-                    setTab("version");
-                    document
-                      .getElementById("bucket-version-section")
-                      ?.scrollIntoView({ block: "nearest" });
-                  }}
-                >
-                  版本控制
-                </button>
-              </div>
-              <div className="v2-management-flow">
-                <h2 id="bucket-policy-section">匿名访问策略</h2>
-                <p className="v2-muted">
-                  {policy ? "已设置匿名访问策略。" : "当前不允许匿名访问。"}
-                  保存前核对 JSON 中的资源与动作。
-                </p>
-                <div className="v2-bucket-policy-field">
-                  <FieldLabel label="策略 JSON">
-                    <input
-                      className="av-field"
-                      value={policy}
-                      placeholder={
-                        '{ "Version": "2012-10-17", "Statement": [] }'
-                      }
-                      onChange={(e) => setPolicy(e.target.value)}
-                      readOnly={!can("s3:PutBucketPolicy", name)}
-                    />
-                  </FieldLabel>
-                </div>
-                <div className="v2-actions">
-                  <button
-                    className="av-button"
-                    style={{ width: 130 }}
-                    onClick={() => {
-                      let json = policy;
-                      try {
-                        json = JSON.stringify(
-                          JSON.parse(
-                            policy || '{"Version":"2012-10-17","Statement":[]}',
-                          ),
-                          null,
-                          2,
-                        );
-                      } catch {}
-                      open(
-                        { kind: "preview-policy", title: "预览 JSON" },
-                        { json },
-                      );
-                    }}
-                  >
-                    预览 JSON
-                  </button>
-                  <button
-                    className="av-button av-primary"
-                    style={{ width: 102 }}
-                    disabled={!can("s3:PutBucketPolicy", name)}
-                    onClick={() =>
-                      open(
-                        {
-                          kind: "bucket-policy",
-                          title: "保存访问策略",
-                          description: "请确认该策略仅授予所需的匿名访问权限。",
-                        },
-                        { json: policy },
-                      )
-                    }
-                  >
-                    保存桶策略
-                  </button>
-                </div>
-                <hr />
-                <h2 id="bucket-version-section">版本控制</h2>
-                <dl className="v2-data">
-                  <dt>当前状态</dt>
-                  <dd>
-                    {version === "Enabled"
-                      ? "已启用"
-                      : version === "Suspended"
-                        ? "已暂停"
-                        : "未启用"}
-                  </dd>
-                </dl>
-                <div className="v2-actions v2-version-actions">
-                  <button
-                    className="av-button"
-                    disabled={!can("s3:PutBucketVersioning", name)}
-                    onClick={() =>
-                      open(
-                        { kind: "version", title: "版本控制" },
-                        {
-                          status:
-                            version === "Enabled" ? "Suspended" : "Enabled",
-                        },
-                      )
-                    }
-                  >
-                    {version === "Enabled" ? "暂停版本控制" : "启用版本控制"}
-                  </button>
-                  <p className="v2-muted">
-                    已启用的存储桶可暂停；暂停不会删除历史版本。
-                  </p>
-                </div>
-              </div>
+              <Tabs
+                value={tab}
+                label="存储桶配置"
+                onValueChange={setTab}
+                items={[
+                  {
+                    value: "policy",
+                    label: "访问策略",
+                    content: (
+                      <div className="v2-management-flow">
+                        <h2 id="bucket-policy-section">匿名访问策略</h2>
+                        <p className="v2-muted">
+                          {savedPolicy
+                            ? "已设置匿名访问策略。"
+                            : "当前不允许匿名访问。"}
+                          保存前核对 JSON 中的资源与动作。
+                        </p>
+                        <div className="v2-bucket-policy-field">
+                          <FieldLabel label="策略 JSON">
+                            <JsonEditor
+                              className="v2-code"
+                              rows={8}
+                              spellCheck={false}
+                              value={policy}
+                              placeholder={
+                                '{ "Version": "2012-10-17", "Statement": [] }'
+                              }
+                              onChange={(e) => {
+                                setPolicy(e.target.value);
+                                setPolicyError("");
+                              }}
+                              readOnly={!can("s3:PutBucketPolicy", name)}
+                            />
+                          </FieldLabel>
+                        </div>
+                        {policyError && (
+                          <p role="alert" className="v2-alert">
+                            {policyError}
+                          </p>
+                        )}
+                        {policy !== savedPolicy && (
+                          <p className="v2-muted">草稿尚未保存</p>
+                        )}
+                        <div className="v2-actions">
+                          <Button
+                            disabled={!policy.trim()}
+                            onClick={() => checkDraft("preview")}
+                          >
+                            预览 JSON
+                          </Button>
+                          <Button
+                            disabled={
+                              !policy.trim() || !can("s3:PutBucketPolicy", name)
+                            }
+                            onClick={() => checkDraft("format")}
+                          >
+                            格式化
+                          </Button>
+                          <Button
+                            variant="primary"
+                            disabled={
+                              !policy.trim() ||
+                              policy === savedPolicy ||
+                              !can("s3:PutBucketPolicy", name)
+                            }
+                            onClick={() => checkDraft("save")}
+                          >
+                            保存桶策略
+                          </Button>
+                          {savedPolicy && (
+                            <Button
+                              className="v2-danger-outline"
+                              disabled={!can("s3:DeleteBucketPolicy", name)}
+                              onClick={() =>
+                                open({
+                                  kind: "remove-policy",
+                                  title: "移除访问策略",
+                                  description:
+                                    "将移除 " +
+                                    name +
+                                    " 已保存的访问策略并丢弃草稿。此操作无法撤销。",
+                                })
+                              }
+                            >
+                              移除策略
+                            </Button>
+                          )}
+                        </div>
+                      </div>
+                    ),
+                  },
+                  {
+                    value: "version",
+                    label: "版本控制",
+                    content: (
+                      <div className="v2-management-flow">
+                        <h2 id="bucket-version-section">版本控制</h2>
+                        <dl className="v2-data">
+                          <dt>当前状态</dt>
+                          <dd>
+                            {version === "Enabled"
+                              ? "已启用"
+                              : version === "Suspended"
+                                ? "已暂停"
+                                : "未启用"}
+                          </dd>
+                        </dl>
+                        <div className="v2-actions v2-version-actions">
+                          <Button
+                            disabled={!can("s3:PutBucketVersioning", name)}
+                            onClick={() =>
+                              open(
+                                { kind: "version", title: "版本控制" },
+                                {
+                                  status:
+                                    version === "Enabled"
+                                      ? "Suspended"
+                                      : "Enabled",
+                                },
+                              )
+                            }
+                          >
+                            {version === "Enabled"
+                              ? "暂停版本控制"
+                              : version === "Suspended"
+                                ? "恢复版本控制"
+                                : "启用版本控制"}
+                          </Button>
+                          <p className="v2-muted">
+                            暂停不会删除历史版本。恢复后，新写入的对象将继续保留版本。
+                          </p>
+                        </div>
+                      </div>
+                    ),
+                  },
+                ]}
+              />
             </>
           )}
         </>
       )}
-      {dialog && (
-        <Modal
-          title={
-            dialog.kind === "user"
-              ? "创建本地用户"
-              : dialog.kind === "group"
-                ? "创建用户组"
-                : dialog.kind === "key"
-                  ? "生成访问密钥"
-                  : dialog.kind === "association"
-                    ? dialog.item?.group
-                      ? "管理组策略"
-                      : "管理用户策略"
-                    : dialog.kind === "members"
-                      ? dialog.item.name
-                      : dialog.kind === "policy"
-                        ? builtIn.has(dialog.item)
-                          ? "查看内置策略"
-                          : dialog.item
-                            ? "编辑策略"
-                            : "创建策略"
-                        : dialog.kind === "version"
-                          ? "版本控制"
-                          : dialog.title
-          }
+      {(discard || blocker.state === "blocked") && (
+        <ConfirmDialog
+          open
+          title="放弃未保存的内容？"
           description={
-            dialog.kind === "user"
-              ? "创建后可在用户列表中分配策略。"
-              : dialog.kind === "group"
-                ? "通过用户组统一管理成员权限。"
-                : dialog.kind === "key"
-                  ? "密钥继承当前账户权限。"
-                  : dialog.kind === "secret"
-                    ? "请保存以下信息，秘密值仅显示一次。"
-                    : dialog.kind === "association"
-                      ? (dialog.item?.group ? "当前用户组 · " : "当前用户 · ") +
-                        dialog.item.name
-                      : dialog.kind === "members"
-                        ? (dialog.item.status === "enabled"
-                            ? "已启用"
-                            : "已停用") +
-                          " · 策略 " +
-                          (dialog.item.policy || "未分配")
-                        : ["add-member", "remove-member"].includes(dialog.kind)
-                          ? "用户组 · " + dialog.item.name
-                          : dialog.kind === "policy"
-                            ? builtIn.has(dialog.item)
-                              ? dialog.item + " · 内置策略不可编辑"
-                              : "保存前核对资源 ARN 与动作。"
-                            : dialog.kind === "version"
-                              ? "存储桶 · " + name
-                              : dialog.description
+            secret
+              ? "离开后将无法再次查看密钥。"
+              : "离开后，尚未保存的修改将丢失。"
           }
-          onClose={close}
-          busy={busy}
-          footer={footer}
-        >
-          {dialogNotice && (
-            <p className="v2-notice" role="status">
-              {dialogNotice}
-            </p>
-          )}
-          {dialogError && (
-            <div className="v2-alert" role="alert">
-              {dialogError}
-            </div>
-          )}
-          <form
-            id="v2-management-form"
-            onSubmit={(e) => {
-              e.preventDefault();
-              submit();
-            }}
+          tone="danger"
+          confirmLabel="确认放弃"
+          cancelLabel="继续编辑"
+          onOpenChange={(value) => {
+            if (value) return;
+            if (!leaving.current && blocker.state === "blocked")
+              blocker.reset();
+            leaving.current = false;
+            setDiscard(false);
+          }}
+          onConfirm={() => {
+            if (blocker.state === "blocked") {
+              leaving.current = true;
+              blocker.proceed();
+            } else close();
+          }}
+        />
+      )}
+      {dialog?.kind === "confirm" ? (
+        <ConfirmDialog
+          open
+          title={dialog.title}
+          description={dialog.description}
+          confirmLabel={
+            "确认" + (dialog.title.match(/^(删除|撤销|停用|启用)/)?.[0] ?? "")
+          }
+          cancelLabel="取消"
+          tone={destructive ? "danger" : "default"}
+          onOpenChange={(v) => {
+            if (!v) close();
+          }}
+          onConfirm={async () => {
+            const { path, method, body } = dialog.item;
+            try {
+              await manage(path, method, body);
+              reload();
+              setNotice("已保存");
+            } catch (error) {
+              throw new Error(errorMessage(error));
+            }
+          }}
+        />
+      ) : (
+        dialog && (
+          <Modal
+            explicitClose={dialog.kind === "secret"}
+            title={
+              dialog.kind === "user"
+                ? "创建本地用户"
+                : dialog.kind === "group"
+                  ? "创建用户组"
+                  : dialog.kind === "key"
+                    ? "生成访问密钥"
+                    : dialog.kind === "association"
+                      ? dialog.item?.group
+                        ? "管理组策略"
+                        : "管理用户策略"
+                      : dialog.kind === "members"
+                        ? dialog.item.name
+                        : dialog.kind === "policy"
+                          ? builtIn.has(dialog.item)
+                            ? "查看内置策略"
+                            : dialog.item
+                              ? policyReadonly(dialog.item)
+                                ? "查看策略"
+                                : "编辑策略"
+                              : "创建策略"
+                          : dialog.kind === "version"
+                            ? "版本控制"
+                            : dialog.title
+            }
+            description={
+              dialog.kind === "user"
+                ? "创建后可在用户列表中分配策略。"
+                : dialog.kind === "group"
+                  ? "通过用户组统一管理成员权限。"
+                  : dialog.kind === "key"
+                    ? "密钥继承当前账户权限。"
+                    : dialog.kind === "secret"
+                      ? "请保存以下信息，秘密值仅显示一次。"
+                      : dialog.kind === "association"
+                        ? (dialog.item?.group
+                            ? "当前用户组 · "
+                            : "当前用户 · ") + dialog.item.name
+                        : dialog.kind === "members"
+                          ? (dialog.item.status === "enabled"
+                              ? "已启用"
+                              : "已停用") +
+                            " · 策略 " +
+                            (dialog.item.policy || "未分配")
+                          : ["add-member", "remove-member"].includes(
+                                dialog.kind,
+                              )
+                            ? "用户组 · " + dialog.item.name
+                            : dialog.kind === "policy"
+                              ? builtIn.has(dialog.item)
+                                ? dialog.item + " · 内置策略不可编辑"
+                                : "保存前核对资源 ARN 与动作。"
+                              : dialog.kind === "version"
+                                ? "存储桶 · " + name
+                                : dialog.description
+            }
+            onClose={dismiss}
+            busy={busy}
+            footer={footer}
           >
-            {dialog.kind === "user" && (
-              <>
-                {field("用户名", "name")}
-                {field("初始密码", "password", "password")}
-              </>
+            {dialogNotice && (
+              <p className="v2-notice" role="status">
+                {dialogNotice}
+              </p>
             )}
-            {dialog.kind === "group" && (
-              <>
-                {field("组名", "name")}
-                {field("成员", "members", "text", false)}
-              </>
+            {dialogError && (
+              <div className="v2-alert" role="alert">
+                {dialogError}
+              </div>
             )}
-            {dialog.kind === "key" && (
-              <>
-                {field("名称", "name")}
-                <p className="v2-muted">
-                  创建成功后，请立即保存秘密值；关闭后无法再次查看。
-                </p>
-              </>
-            )}
-            {dialog.kind === "secret" && secret && (
-              <>
-                <FieldLabel label="Access Key">
-                  <input
-                    className="av-field"
-                    readOnly
-                    value={secret.accessKey}
-                  />
-                </FieldLabel>
-                <FieldLabel label="Secret Key">
-                  <input
-                    className="av-field"
-                    readOnly
-                    value={secret.secretKey}
-                  />
-                </FieldLabel>
-                <p className="v2-muted">
-                  关闭后无法再次查看秘密值，请妥善保管。
-                </p>
-              </>
-            )}
-            {dialog.kind === "association" && (
-              <>
-                <FieldLabel label="策略">
-                  <select
-                    className="v2-select"
-                    required
-                    value={form.policy || ""}
-                    onChange={(e) => change("policy", e.target.value)}
+            <Form
+              id="v2-management-form"
+              onSubmit={(e) => {
+                e.preventDefault();
+                submit();
+              }}
+            >
+              {dialog.kind === "user" && (
+                <>
+                  {field("用户名", "name")}
+                  {field("初始密码", "password", "password")}
+                </>
+              )}
+              {dialog.kind === "group" && (
+                <>
+                  {field("组名", "name")}
+                  <FieldLabel
+                    label={
+                      "搜索用户（至少 1 人，已选 " + members.length + " 人）"
+                    }
                   >
-                    <option value="">选择策略</option>
-                    {options.map((p) => (
-                      <option key={p}>{p}</option>
+                    <SearchInput
+                      value={memberFilter}
+                      placeholder="搜索用户"
+                      onChange={(e) => setMemberFilter(e.target.value)}
+                    />
+                  </FieldLabel>
+                  <div
+                    className="v2-member-options"
+                    role="group"
+                    aria-label="选择组成员"
+                  >
+                    {options
+                      .filter((u) =>
+                        u
+                          .toLowerCase()
+                          .includes(memberFilter.trim().toLowerCase()),
+                      )
+                      .map((u) => (
+                        <label key={u} className="v2-check">
+                          <Checkbox
+                            disabled={busy}
+                            checked={members.includes(u)}
+                            onChange={(e) =>
+                              setMembers(
+                                e.target.checked
+                                  ? [...members, u]
+                                  : members.filter((v) => v !== u),
+                              )
+                            }
+                          />
+                          {u}
+                        </label>
+                      ))}
+                    {!options.some((u) =>
+                      u
+                        .toLowerCase()
+                        .includes(memberFilter.trim().toLowerCase()),
+                    ) && <span className="v2-muted">没有可选用户</span>}
+                  </div>
+                </>
+              )}
+              {dialog.kind === "key" && (
+                <>
+                  {field("名称", "name")}
+                  <p className="v2-muted">
+                    创建成功后，请立即保存秘密值；关闭后无法再次查看。
+                  </p>
+                </>
+              )}
+              {dialog.kind === "secret" && secret && (
+                <>
+                  {(["Access Key", "Secret Key"] as const).map((key) => {
+                    const value =
+                      key === "Access Key"
+                        ? secret.accessKey
+                        : secret.secretKey;
+                    return (
+                      <div key={key} className="v2-secret-field">
+                        <FieldLabel label={key}>
+                          <Input
+                            readOnly
+                            value={value}
+                            onFocus={(e) => e.currentTarget.select()}
+                          />
+                        </FieldLabel>
+                        <Button
+                          type="button"
+                          aria-label={"复制 " + key}
+                          onClick={async () => {
+                            const id = epoch.current;
+                            let result = "已复制";
+                            try {
+                              await navigator.clipboard.writeText(value);
+                            } catch {
+                              result = "复制失败，请选择后手动复制";
+                            }
+                            if (id === epoch.current)
+                              setCopyStatus((v) => ({ ...v, [key]: result }));
+                          }}
+                        >
+                          复制
+                        </Button>
+                        {copyStatus[key] && (
+                          <small role="status">
+                            {key} · {copyStatus[key]}
+                          </small>
+                        )}
+                      </div>
+                    );
+                  })}
+                  <p className="v2-muted">
+                    关闭后无法再次查看秘密值，请妥善保管。
+                  </p>
+                </>
+              )}
+              {dialog.kind === "association" && (
+                <>
+                  <p className="v2-muted">
+                    当前关联 · {associations.join("、") || "未分配"}
+                    。附加或撤销立即生效。
+                  </p>
+                  <FieldLabel label="策略">
+                    <Select
+                      required
+                      value={form.policy || ""}
+                      disabled={busy}
+                      label="策略"
+                      options={options.map((v) => ({ label: v, value: v }))}
+                      placeholder="选择策略"
+                      onValueChange={(v) => change("policy", v)}
+                    />
+                  </FieldLabel>
+                  <div className="v2-actions">
+                    {[false, true].map((remove) => (
+                      <Button
+                        key={String(remove)}
+                        type="button"
+                        disabled={
+                          busy ||
+                          !form.policy ||
+                          associations.includes(form.policy) !== remove
+                        }
+                        onClick={() =>
+                          mutate(
+                            () =>
+                              manage("/associations", "POST", {
+                                policy: form.policy,
+                                [dialog.item.group ? "group" : "user"]:
+                                  dialog.item.name,
+                                remove,
+                              }),
+                            () => {
+                              setAssociations((a) =>
+                                remove
+                                  ? a.filter((x) => x !== form.policy)
+                                  : [...a, form.policy],
+                              );
+                              setDialogNotice(
+                                remove ? "已撤销关联" : "已附加策略",
+                              );
+                            },
+                          )
+                        }
+                      >
+                        {remove ? "撤销关联" : "附加策略"}
+                      </Button>
                     ))}
-                  </select>
-                </FieldLabel>
-                <div className="v2-actions">
-                  {[false, true].map((remove) => (
-                    <button
-                      key={String(remove)}
-                      className="av-button"
+                  </div>
+                </>
+              )}
+              {dialog.kind === "policy" && (
+                <>
+                  {!dialog.item ? field("名称", "name") : <p>{dialog.item}</p>}
+                  <>
+                    <JsonEditor
+                      className="v2-code"
+                      style={{ height: 220 }}
+                      aria-label="策略 JSON"
+                      required
+                      readOnly={
+                        busy ||
+                        policyReadonly(dialog.item) ||
+                        (!!dialog.item && !originalJson)
+                      }
+                      value={form.json || ""}
+                      onChange={(e) => change("json", e.target.value)}
+                    />
+                    {!policyReadonly(dialog.item) && (
+                      <Button
+                        type="button"
+                        disabled={!form.json || busy}
+                        onClick={() => {
+                          try {
+                            change(
+                              "json",
+                              JSON.stringify(JSON.parse(form.json), null, 2),
+                            );
+                            setDialogError("");
+                          } catch {
+                            setDialogError("JSON 格式不正确，请检查后重试。");
+                          }
+                        }}
+                      >
+                        格式化
+                      </Button>
+                    )}
+                  </>
+                </>
+              )}
+              {dialog.kind === "members" && (
+                <>
+                  {table(
+                    ["用户名", "来源", "状态", "操作"],
+                    members.map((m) => (
+                      <tr key={m}>
+                        <td>{m}</td>
+                        <td>本地用户</td>
+                        <td>已加入</td>
+                        <td>
+                          {action(
+                            "移除",
+                            () =>
+                              open(
+                                {
+                                  kind: "remove-member",
+                                  title: "移除组成员",
+                                  item: { ...dialog.item, members },
+                                },
+                                { member: m },
+                              ),
+                            !can("admin:RemoveUserFromGroup"),
+                          )}
+                        </td>
+                      </tr>
+                    )),
+                    undefined,
+                    true,
+                  )}
+                  {!members.length && (
+                    <p className="v2-muted">此组暂无成员。</p>
+                  )}
+                  <div className="v2-actions">
+                    <Button
                       type="button"
-                      disabled={busy || !form.policy}
+                      disabled={!can("admin:AddUserToGroup")}
                       onClick={() =>
-                        mutate(
-                          () =>
-                            manage("/associations", "POST", {
-                              policy: form.policy,
-                              [dialog.item.group ? "group" : "user"]:
-                                dialog.item.name,
-                              remove,
-                            }),
-                          () =>
-                            setDialogNotice(
-                              remove ? "已撤销关联" : "已附加策略",
-                            ),
+                        open({
+                          kind: "add-member",
+                          title: "添加组成员",
+                          item: { ...dialog.item, members },
+                        })
+                      }
+                    >
+                      添加成员
+                    </Button>
+                    <Button
+                      type="button"
+                      disabled={
+                        !can(
+                          dialog.item.status === "enabled"
+                            ? "admin:DisableGroup"
+                            : "admin:EnableGroup",
+                        )
+                      }
+                      onClick={() =>
+                        confirm(
+                          (dialog.item.status === "enabled"
+                            ? "停用 "
+                            : "启用 ") +
+                            dialog.item.name +
+                            "？",
+                          "更改组状态将影响该组成员获得的权限。",
+                          "/groups/" + encodeURIComponent(dialog.item.name),
+                          "PUT",
+                          {
+                            status:
+                              dialog.item.status === "enabled"
+                                ? "disabled"
+                                : "enabled",
+                          },
                         )
                       }
                     >
-                      {remove ? "撤销关联" : "附加策略"}
-                    </button>
-                  ))}
-                </div>
-              </>
-            )}
-            {dialog.kind === "policy" && (
-              <>
-                {!builtIn.has(dialog.item) && field("名称", "name")}
-                <>
-                  <textarea
-                    className="v2-code"
-                    style={{ height: 220 }}
-                    aria-label="策略 JSON"
-                    required
-                    readOnly={builtIn.has(dialog.item)}
-                    value={form.json || ""}
-                    onChange={(e) => change("json", e.target.value)}
-                  />
+                      {dialog.item.status === "enabled" ? "停用组" : "启用组"}
+                    </Button>
+                  </div>
                 </>
-              </>
-            )}
-            {dialog.kind === "members" && (
-              <>
-                {table(
-                  ["名称 / 版本", "说明", "状态 / 大小"],
-                  members.map((m) => (
-                    <tr key={m} aria-selected={form.member === m}>
-                      <td>
-                        <button
-                          type="button"
-                          className="v2-text-button"
-                          onClick={() => change("member", m)}
-                        >
-                          {m}
-                        </button>
-                      </td>
-                      <td>本地用户</td>
-                      <td>已加入</td>
-                    </tr>
-                  )),
-                  ["37%", "42%", "21%"],
-                )}
-                {!members.length && <p className="v2-muted">此组暂无成员。</p>}
-                <div className="v2-actions">
-                  <button
-                    type="button"
-                    className="av-button"
-                    disabled={!can("admin:AddUserToGroup")}
-                    onClick={() =>
-                      open({
-                        kind: "add-member",
-                        title: "添加组成员",
-                        item: { ...dialog.item, members },
-                      })
-                    }
-                  >
-                    添加成员
-                  </button>
-                  <button
-                    type="button"
-                    className="av-button"
-                    disabled={
-                      !members.length || !can("admin:RemoveUserFromGroup")
-                    }
-                    onClick={() =>
-                      open(
-                        {
-                          kind: "remove-member",
-                          title: "移除组成员",
-                          item: { ...dialog.item, members },
-                        },
-                        { member: form.member || members[0] },
-                      )
-                    }
-                  >
-                    移除成员
-                  </button>
-                  <button
-                    type="button"
-                    className="av-button"
-                    disabled={
-                      !can(
-                        dialog.item.status === "enabled"
-                          ? "admin:DisableGroup"
-                          : "admin:EnableGroup",
-                      )
-                    }
-                    onClick={() =>
-                      confirm(
-                        dialog.item.status === "enabled" ? "停用组" : "启用组",
-                        "更改组状态将影响该组成员获得的权限。",
-                        "/groups/" + encodeURIComponent(dialog.item.name),
-                        "PUT",
-                        {
-                          status:
-                            dialog.item.status === "enabled"
-                              ? "disabled"
-                              : "enabled",
-                        },
-                      )
-                    }
-                  >
-                    {dialog.item.status === "enabled" ? "停用组" : "启用组"}
-                  </button>
-                </div>
-              </>
-            )}
-            {dialog.kind === "remove-member" && (
-              <>
+              )}
+              {dialog.kind === "remove-member" && (
+                <>
+                  <FieldLabel label="成员">
+                    <Input readOnly value={form.member} />
+                  </FieldLabel>
+                  <p className="v2-muted">移除成员不会删除用户账户。</p>
+                </>
+              )}
+              {dialog.kind === "add-member" && (
                 <FieldLabel label="成员">
-                  <input className="av-field" readOnly value={form.member} />
-                </FieldLabel>
-                <p className="v2-muted">移除成员不会删除用户账户。</p>
-              </>
-            )}
-            {dialog.kind === "add-member" && (
-              <FieldLabel label="成员">
-                <select
-                  className="v2-select"
-                  required
-                  value={form.member || ""}
-                  onChange={(e) => change("member", e.target.value)}
-                >
-                  <option value="">选择用户</option>
-                  {options.map((m) => (
-                    <option key={m}>{m}</option>
-                  ))}
-                </select>
-              </FieldLabel>
-            )}
-            {dialog.kind === "version" && (
-              <>
-                <FieldLabel label="当前状态">
-                  <input
-                    className="av-field"
-                    readOnly
-                    value={
-                      version === "Enabled"
-                        ? "已启用"
-                        : version === "Suspended"
-                          ? "已暂停"
-                          : "未启用"
-                    }
+                  <Select
+                    required
+                    value={form.member || ""}
+                    label="成员"
+                    options={options.map((v) => ({ label: v, value: v }))}
+                    placeholder="选择用户"
+                    onValueChange={(v) => change("member", v)}
                   />
                 </FieldLabel>
-                <p className="v2-muted">
-                  {version
-                    ? "暂停不会删除历史版本。实际可用性由服务端权限决定。"
-                    : "启用后保存对象历史版本。实际可用性由服务端权限决定。"}
-                </p>
-              </>
-            )}
-            {dialog.kind === "preview-policy" && (
-              <pre className="v2-code">{form.json}</pre>
-            )}
-            {dialog.kind === "bucket-policy" && (
-              <pre className="v2-code">{form.json || "无匿名访问策略"}</pre>
-            )}
-          </form>
-        </Modal>
+              )}
+              {dialog.kind === "version" && (
+                <>
+                  <FieldLabel label="当前状态">
+                    <Input
+                      readOnly
+                      value={
+                        version === "Enabled"
+                          ? "已启用"
+                          : version === "Suspended"
+                            ? "已暂停"
+                            : "未启用"
+                      }
+                    />
+                  </FieldLabel>
+                  <p className="v2-muted">
+                    {version === "Suspended"
+                      ? "恢复后，新写入的对象将继续保留版本。"
+                      : version
+                        ? "暂停不会删除历史版本。实际可用性由服务端权限决定。"
+                        : "启用后保存对象历史版本。实际可用性由服务端权限决定。"}
+                  </p>
+                </>
+              )}
+              {dialog.kind === "preview-policy" && (
+                <pre className="v2-code">{form.json}</pre>
+              )}
+              {dialog.kind === "bucket-policy" && (
+                <pre className="v2-code">{form.json || "无匿名访问策略"}</pre>
+              )}
+            </Form>
+          </Modal>
+        )
+      )}
+    </>
+  );
+  return (
+    <main
+      className={
+        "v2-page v2-management v2-management-" +
+        area +
+        (area === "config" ? " mina-page" : "")
+      }
+      aria-label="MinaIO 管理工作区"
+    >
+      {area === "config" ? (
+        <SystemManagementHeader
+          active={area}
+          description={areas[area][1]}
+          actions={actions}
+        >
+          {contents}
+        </SystemManagementHeader>
+      ) : (
+        <>
+          <PageHeader
+            title={
+              area === "buckets" && name
+                ? name
+                : areas[area]?.[0] || "管理工作区"
+            }
+            description={
+              area === "buckets" && name
+                ? "存储桶配置 · " +
+                  (savedPolicy ? "已设置访问策略" : "当前访问权限为私有")
+                : areas[area]?.[1]
+            }
+            actions={actions}
+          />
+          {hasActiveTab ? (
+            <Tabs
+              value={area}
+              label="访问管理"
+              onValueChange={(target) => {
+                if (target !== area) go(target);
+              }}
+              items={visibleTabs.map(({ area: target, label }) => ({
+                value: target,
+                label: target === "groups" ? "组" : label,
+                content: target === area ? contents : null,
+              }))}
+            />
+          ) : (
+            contents
+          )}
+        </>
       )}
     </main>
   );
