@@ -6,11 +6,12 @@
  
 +import { AppearanceProvider } from "./custom/Appearance";
  import React, { Fragment } from "react";
- import { GlobalStyles, ThemeHandler } from "mds";
+-import { GlobalStyles, ThemeHandler } from "mds";
++import { ThemeHandler } from "mds";
  import "react-virtualized/styles.css";
-@@ -43,7 +44,7 @@
+@@ -43,7 +44,6 @@
      <Fragment>
-       <GlobalStyles />
+-      <GlobalStyles />
        <ThemeHandler darkMode={darkMode} customTheme={thm}>
 -        {children}
 +        <AppearanceProvider>{children}</AppearanceProvider>
@@ -885,40 +886,70 @@
          sx={{
 --- a/web-app/src/screens/Console/Console.tsx
 +++ b/web-app/src/screens/Console/Console.tsx
-@@ -18,11 +18,9 @@
-   Fragment,
+@@ -19,15 +19,9 @@
    Suspense,
    useEffect,
 -  useLayoutEffect,
-   useState,
+-  useState,
  } from "react";
 -import { MainContainer, ProgressBar, Snackbar } from "mds";
 -import debounce from "lodash/debounce";
-+import { ProgressBar, Snackbar } from "mds";
  import { Navigate, Route, Routes, useLocation } from "react-router-dom";
  import { useSelector } from "react-redux";
  import { selFeatures, selSession } from "./consoleSlice";
-@@ -36,8 +34,8 @@
- } from "../../common/SecureComponent/permissions";
+
+-import { AppState, useAppDispatch } from "../../store";
+-import MainError from "./Common/MainError/MainError";
+ import {
+   CONSOLE_UI_RESOURCE,
+@@ -37,37 +31,23 @@
  import { hasPermission } from "../../common/SecureComponent";
  import { IRouteRule } from "./Menu/types";
 -import { menuOpen, setSnackBarMessage } from "../../systemSlice";
 -import MenuWrapper from "./Menu/MenuWrapper";
-+import { setSnackBarMessage } from "../../systemSlice";
++import { useAppDispatch } from "../../store";
 +import ConsoleLayout from "../../custom/ConsoleLayout";
  import LoadingComponent from "../../common/LoadingComponent";
- import AddBucketModal from "./Buckets/ListBuckets/AddBucket/AddBucketModal";
+-import AddBucketModal from "./Buckets/ListBuckets/AddBucket/AddBucketModal";
 
-@@ -54,7 +52,6 @@
+-const ObjectManager = React.lazy(
+-  () => import("./Common/ObjectManager/ObjectManager"),
+-);
++const ObjectBrowser = React.lazy(() => import("../../custom/BrowserWorkspace"));
+
+-const ObjectBrowser = React.lazy(() => import("./ObjectBrowser/ObjectBrowser"));
++const Buckets = () => {
++  const { pathname } = useLocation();
++  return <Navigate replace to="/browser" state={{ createBucket: /\/add-bucket\/?$/.test(pathname) }} />;
++};
+
+-const Buckets = React.lazy(() => import("./Buckets/Buckets"));
+-
+-const License = React.lazy(() => import("./License/License"));
++const License = React.lazy(() => import("../../custom/LicenseV2"));
++const ManagementWorkspace = React.lazy(() => import("../../custom/ManagementV2"));
+
  const Console = () => {
    const dispatch = useAppDispatch();
    const { pathname = "" } = useLocation();
 -  const open = useSelector((state: AppState) => state.system.sidebarOpen);
    const session = useSelector(selSession);
    const features = useSelector(selFeatures);
-   const snackBarMessage = useSelector(
-@@ -74,22 +71,6 @@
-   useEffect(() => {
+-  const snackBarMessage = useSelector(
+-    (state: AppState) => state.system.snackBar,
+-  );
+-  const loadingProgress = useSelector(
+-    (state: AppState) => state.system.loadingProgress,
+-  );
+-  const createBucketOpen = useSelector(
+-    (state: AppState) => state.addBucket.addBucketOpen,
+-  );
+-
+-  const [openSnackbar, setOpenSnackbar] = useState<boolean>(false);
+-
+   const obOnly = !!features?.includes("object-browser-only");
+
+@@ -75,20 +55,4 @@
      dispatch({ type: "socket/OBConnect" });
    }, [dispatch]);
 -
@@ -939,9 +970,34 @@
 -  });
 
    const consoleAdminRoutes: IRouteRule[] = [
+@@ -122,4 +86,5 @@
+       },
+     },
++    { component: ManagementWorkspace, path: "/manage", forceDisplay: true },
      {
-@@ -165,10 +146,7 @@
-   return (
+       component: License,
+@@ -142,20 +107,4 @@
+   );
+
+-  const closeSnackBar = () => {
+-    setOpenSnackbar(false);
+-    dispatch(setSnackBarMessage(""));
+-  };
+-
+-  useEffect(() => {
+-    if (snackBarMessage.message === "") {
+-      setOpenSnackbar(false);
+-      return;
+-    }
+-    // Open SnackBar
+-    if (snackBarMessage.type !== "error") {
+-      setOpenSnackbar(true);
+-    }
+-  }, [snackBarMessage]);
+-
+   let hideMenu = false;
+   if (features?.includes("hide-menu") || pathname.endsWith("/hop") || obOnly) {
+@@ -166,30 +115,6 @@
      <Fragment>
        {session && session.status === "ok" ? (
 -        <MainContainer
@@ -950,14 +1006,150 @@
 -        >
 +        <ConsoleLayout showNavigation={!hideMenu}>
            <Fragment>
-             {loadingProgress < 100 && (
-               <ProgressBar
-@@ -217,7 +195,7 @@
-               />
+-            {loadingProgress < 100 && (
+-              <ProgressBar
+-                barHeight={3}
+-                variant="determinate"
+-                value={loadingProgress}
+-                sx={{ width: "100%", position: "absolute", top: 0, left: 0 }}
+-              />
+-            )}
+-            {createBucketOpen && <AddBucketModal />}
+-            <MainError />
+-            <Snackbar
+-              onClose={closeSnackBar}
+-              open={openSnackbar}
+-              message={snackBarMessage.message}
+-              variant={snackBarMessage.type === "error" ? "error" : "default"}
+-              autoHideDuration={snackBarMessage.type === "error" ? 10 : 5}
+-              condensed
+-            />
+-            <Suspense fallback={<LoadingComponent />}>
+-              <ObjectManager />
+-            </Suspense>
+             <Routes>
+               {allowedRoutes.map((route: any) => (
+@@ -218,5 +143,5 @@
              </Routes>
            </Fragment>
 -        </MainContainer>
 +        </ConsoleLayout>
        ) : null}
      </Fragment>
+--- a/web-app/src/MainRouter.tsx
++++ b/web-app/src/MainRouter.tsx
+@@ -16,8 +16,8 @@
+
+ import React, { Suspense } from "react";
+-import { BrowserRouter, Route, Routes } from "react-router-dom";
++import { createBrowserRouter, createRoutesFromElements, RouterProvider, Route } from "react-router-dom";
+ import ProtectedRoute from "./ProtectedRoutes";
+ import LoadingComponent from "./common/LoadingComponent";
+-import AppConsole from "./screens/Console/ConsoleKBar";
++import AppConsole from "./custom/ConsoleEntry";
+ import { baseUrl } from "./history";
+
+@@ -25,8 +25,6 @@
+ const Logout = React.lazy(() => import("./screens/LogoutPage/LogoutPage"));
+
+-const MainRouter = () => {
+-  return (
+-    <BrowserRouter basename={baseUrl}>
+-      <Routes>
++const router = createBrowserRouter(createRoutesFromElements(
++  <>
+         <Route
+           path="/logout"
+@@ -49,8 +47,7 @@
+           element={<ProtectedRoute Component={AppConsole} />}
+         />
+-      </Routes>
+-    </BrowserRouter>
+-  );
+-};
++  </>
++), { basename: baseUrl });
++const MainRouter = () => <RouterProvider router={router} />;
+
+ export default MainRouter;
+--- a/web-app/src/websockets/objectBrowserWSMiddleware.ts
++++ b/web-app/src/websockets/objectBrowserWSMiddleware.ts
+@@ -15,7 +15,7 @@
+ // along with this program.  If not, see <http://www.gnu.org/licenses/>.
+
+ import get from "lodash/get";
+-import { Middleware } from "@reduxjs/toolkit";
++import { createAction, isAction, Middleware } from "@reduxjs/toolkit";
+ import { AppState } from "../store";
+ import { wsProtocol } from "../utils/wsUtils";
+ import {
+@@ -37,6 +37,13 @@
+ import { permissionItems } from "../screens/Console/Buckets/ListBuckets/Objects/utils";
+ import { setErrorSnackMessage } from "../systemSlice";
+
++const requestObjects = createAction<{
++  path: string;
++  bucketName: string;
++  rewindMode?: boolean;
++  date?: string;
++}>("socket/OBRequest");
++
+ let wsInFlight: boolean = false;
+ let currentRequestID: number = 0;
+
+@@ -54,6 +61,7 @@
+     );
+     const bucketName = get(storeState, "objectBrowser.selectedBucket", "");
+
++    if (!isAction(action)) return next(action);
+     const { type } = action;
+     switch (type) {
+       case "socket/OBConnect":
+@@ -182,7 +190,8 @@
+
+         break;
+
+-      case "socket/OBRequest":
++      case requestObjects.type:
++        if (!requestObjects.match(action)) return next(action);
+         if (objectsWS && objectsWS.readyState === 1) {
+           try {
+             const newRequestID = currentRequestID + 1;
+--- a/web-app/src/common/LoadingComponent.tsx
++++ b/web-app/src/common/LoadingComponent.tsx
+@@ -15,29 +15,12 @@
+ //  along with this program.  If not, see <http://www.gnu.org/licenses/>.
+
+ import React from "react";
+-import { Loader, Grid } from "mds";
++import { Loading } from "@eacsu/mina-ui";
+
+-const LoadingComponent = () => {
++export default function LoadingComponent() {
+   return (
+-    <Grid
+-      container
+-      sx={{
+-        height: "100vh",
+-        display: "flex",
+-        flexDirection: "column",
+-        alignItems: "center",
+-        justifyContent: "center",
+-      }}
+-    >
+-      <Grid
+-        item
+-        xs={3}
+-        sx={{ display: "flex", justifyContent: "center", alignItems: "center" }}
+-      >
+-        <Loader style={{ width: 35, height: 35 }} />
+-      </Grid>
+-    </Grid>
++    <div className="mina-route-loading">
++      <Loading label="正在加载…" />
++    </div>
    );
+-};
+-
+-export default LoadingComponent;
++}

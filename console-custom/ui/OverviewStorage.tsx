@@ -1,115 +1,125 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
+import { lazy, Suspense, useEffect, useRef, useState } from "react";
+import { Button, Card } from "@eacsu/mina-ui";
+import { Copy } from "lucide-react";
 import { bytes } from "./V2";
+import {
+  capacitySeries,
+  Drive,
+  driveHealth,
+  states,
+  StorageNode,
+  uptime,
+} from "./overview";
 import "./overview-storage.css";
 
-type DriveCapacity = {
-  totalBytes: number;
-  usedBytes: number;
-  availableBytes: number;
-};
+function DrivePath({ path }: { path: string }) {
+  const source = useRef<HTMLSpanElement>(null);
+  const [result, setResult] = useState("");
+  const copy = async () => {
+    try {
+      await navigator.clipboard.writeText(path);
+      setResult("已复制");
+    } catch {
+      // Plain HTTP origins may have no Clipboard API.
+      const selection = window.getSelection();
+      if (!source.current || !selection) return setResult("请手动复制");
+      selection.selectAllChildren(source.current);
+      try {
+        if (document.execCommand("copy")) {
+          selection.removeAllRanges();
+          return setResult("已复制");
+        }
+      } catch {}
+      setResult("请手动复制");
+    }
+  };
+  return (
+    <div className="v2-drive-path">
+      <span ref={source} dir="auto">
+        {path || "未知路径"}
+      </span>
+      {path && (
+        <Button
+          variant="ghost"
+          onClick={copy}
+          onBlur={() => setResult("")}
+          aria-live="polite"
+        >
+          <Copy aria-hidden />
+          {result || "复制路径"}
+        </Button>
+      )}
+    </div>
+  );
+}
 
-type Drive = {
-  path: string;
-  state: "online" | "offline" | "abnormal" | "unknown";
-  capacity: DriveCapacity | null;
-};
-
-export type StorageNode = {
-  endpoint: string;
+const Chart = lazy(() => import("./CapacityChart"));
+function DriveList({
+  drives,
+  single,
+}: {
   drives: Drive[];
-};
-
-const driveStates = {
-  online: "在线",
-  offline: "离线",
-  abnormal: "异常",
-  unknown: "未知",
-} as const;
-
-const usage = (capacity: DriveCapacity) =>
-  (capacity.usedBytes / capacity.totalBytes) * 100;
-
-const refreshTime = new Intl.DateTimeFormat("zh-CN", {
-  hour: "2-digit",
-  minute: "2-digit",
-  second: "2-digit",
-  hour12: false,
-});
-
-function DriveList({ drives }: { drives: Drive[] }) {
-  if (drives.length === 0) {
+  single?: StorageNode[];
+}) {
+  if (!drives.length)
     return <p className="v2-muted v2-drive-empty">暂无驱动器数据。</p>;
-  }
-
   return (
     <ul className="v2-drives">
-      {drives.map(({ path, state, capacity }, index) => {
-        const percent = capacity ? usage(capacity) : undefined;
-        const level =
-          percent === undefined
-            ? undefined
-            : percent >= 90
-              ? "critical"
-              : percent >= 80
-                ? "warning"
-                : "normal";
+      {drives.map((drive, i) => {
+        const { path, state, capacity } = drive;
+        const { percent, warning, critical } = driveHealth(drive);
         return (
-          <li className="v2-drive" key={path || index}>
-            <div className="v2-drive-utilization" data-level={level}>
-              <span className="v2-drive-ring">
-                <svg viewBox="0 0 72 72" aria-hidden="true">
-                  <circle
-                    className="v2-drive-ring-track"
-                    cx="36"
-                    cy="36"
-                    r="31"
-                  />
-                  {percent !== undefined && (
-                    <circle
-                      className="v2-drive-ring-used"
-                      cx="36"
-                      cy="36"
-                      r="31"
-                      pathLength="100"
-                      strokeDasharray={`${percent} 100`}
-                      transform="rotate(-90 36 36)"
-                    />
-                  )}
-                </svg>
-                <span className="v2-drive-ring-readout">
-                  <span className="v2-drive-ring-caption">占用率</span>
-                  <span className="v2-drive-ring-value">
-                    {percent === undefined ? "—" : `${percent.toFixed(1)}%`}
-                  </span>
-                </span>
+          <li
+            className="v2-drive"
+            key={path || i}
+            data-level={critical ? "critical" : warning ? "warning" : "normal"}
+          >
+            <div className="v2-drive-heading">
+              <strong>
+                {percent === null ? "—" : percent.toFixed(1) + "%"}
+              </strong>
+              <span>已用</span>
+              {state === "online" && warning && <b>{warning}</b>}
+              <span className="v2-node-state" data-state={state}>
+                {states[state]}
               </span>
-              {level === "warning" && <small>余量偏低</small>}
-              {level === "critical" && <small>接近满盘</small>}
             </div>
-            <div className="v2-drive-details">
-              <div className="v2-drive-heading">
-                <h3 className="v2-drive-path" title={path || undefined}>
-                  {path || "—"}
-                </h3>
-                <span className="v2-drive-state" data-state={state}>
-                  {driveStates[state]}
-                </span>
-              </div>
-              <dl className="v2-drive-capacity">
-                <div>
-                  <dt>总容量</dt>
-                  <dd>{bytes(capacity?.totalBytes)}</dd>
+            {single ? (
+              <Suspense fallback={<p>正在加载容量分布…</p>}>
+                <Chart nodes={single} />
+              </Suspense>
+            ) : percent !== null && capacity ? (
+              <>
+                <div
+                  className="v2-drive-track"
+                  role="meter"
+                  aria-label={(path || "驱动器") + " 磁盘占用率"}
+                  aria-valuemin={0}
+                  aria-valuemax={100}
+                  aria-valuenow={Number(percent.toFixed(1))}
+                >
+                  <div style={{ width: percent + "%" }} />
                 </div>
-                <div>
-                  <dt>已用</dt>
-                  <dd>{bytes(capacity?.usedBytes)}</dd>
-                </div>
-                <div>
-                  <dt>可用</dt>
-                  <dd>{bytes(capacity?.availableBytes)}</dd>
-                </div>
-              </dl>
-            </div>
+                <dl className="v2-drive-capacity">
+                  <div>
+                    <dt>总容量</dt>
+                    <dd>{bytes(capacity.totalBytes)}</dd>
+                  </div>
+                  <div>
+                    <dt>已用</dt>
+                    <dd>{bytes(capacity.usedBytes)}</dd>
+                  </div>
+                  <div>
+                    <dt>可用</dt>
+                    <dd>{bytes(capacity.availableBytes)}</dd>
+                  </div>
+                </dl>
+              </>
+            ) : (
+              <p className="v2-muted">暂时无法获取容量。</p>
+            )}
+            <DrivePath path={path} />
           </li>
         );
       })}
@@ -117,103 +127,116 @@ function DriveList({ drives }: { drives: Drive[] }) {
   );
 }
 
+function NodeDetails({ node }: { node: StorageNode }) {
+  const { drives, endpoint, state = "unknown", version, uptimeSeconds } = node;
+  const readings = drives.map(driveHealth);
+  const highest = readings.reduce(
+    (max, r) => Math.max(max, r.percent ?? -1),
+    -1,
+  );
+  const affected = readings.filter((r) => r.warning).length;
+  const needsAttention = state !== "online" || affected > 0 || !drives.length;
+  const [open, setOpen] = useState(needsAttention);
+  useEffect(() => {
+    if (needsAttention) setOpen(true);
+  }, [needsAttention]);
+  return (
+    <details
+      className="v2-drive-node"
+      open={open}
+      onToggle={(e) => setOpen(e.currentTarget.open)}
+    >
+      <summary>
+        <strong>{endpoint || "未知节点"}</strong>
+        <span className="v2-node-state" data-state={state}>
+          {states[state]}
+        </span>
+        <span>
+          {drives.length} 个驱动器
+          {affected > 0 && " · " + affected + " 个需关注"}
+        </span>
+        <span>最高占用 {highest < 0 ? "—" : highest.toFixed(1) + "%"}</span>
+      </summary>
+      <p className="v2-muted">
+        版本 {version || "—"} · 运行时长 {uptime(uptimeSeconds)}
+      </p>
+      <DriveList drives={drives} />
+    </details>
+  );
+}
+
 export default function OverviewStorage({
   nodes,
-  updatedAt,
-  refreshFailed,
+  driveCount,
+  region,
 }: {
   nodes: StorageNode[];
-  updatedAt: number;
-  refreshFailed: boolean;
+  driveCount: number;
+  region: string;
 }) {
-  const counts = { online: 0, offline: 0, abnormal: 0, unknown: 0 };
-  let mostUsed:
-    | { path: string; endpoint: string; percent: number; available: number }
-    | undefined;
-  for (const { endpoint, drives } of nodes) {
-    for (const { path, state, capacity } of drives) {
-      counts[state]++;
-      if (!capacity) continue;
-      const percent = usage(capacity);
-      if (!mostUsed || percent > mostUsed.percent) {
-        mostUsed = {
-          path,
-          endpoint,
-          percent,
-          available: capacity.availableBytes,
-        };
-      }
-    }
-  }
-  const hasDrives = Object.values(counts).some((count) => count > 0);
-
+  const multi = nodes.length > 1;
+  const versions = new Set(nodes.map((n) => n.version));
   return (
-    <section className="v2-overview-storage" aria-labelledby="storage-title">
-      <div className="v2-storage-heading">
-        <div>
-          <h2 id="storage-title">磁盘容量</h2>
-          <p className="v2-muted">
-            容量按数据路径所在的文件系统统计，包含该文件系统上的其他数据。
-          </p>
-        </div>
-        <p className="v2-muted" role="status">
-          最近成功刷新{" "}
-          <time dateTime={new Date(updatedAt).toISOString()}>
-            {refreshTime.format(updatedAt)}
-          </time>
+    <div className="v2-overview-detail">
+      <Card
+        outlined
+        role="region"
+        className="v2-overview-storage"
+        aria-labelledby="storage-title"
+      >
+        <h2 id="storage-title">磁盘容量</h2>
+        <p className="v2-muted">
+          按数据路径所在的文件系统统计，包含其他应用占用的空间。
         </p>
-      </div>
-      {refreshFailed && (
-        <p className="v2-storage-refresh-error" role="status">
-          刷新失败，当前显示上次取得的数据。
-        </p>
-      )}
-      {hasDrives && (
-        <dl className="v2-storage-summary">
+        {multi ? (
+          nodes.map((node, i) => (
+            <NodeDetails key={node.endpoint || i} node={node} />
+          ))
+        ) : (
+          <DriveList
+            single={
+              driveCount === 1 && capacitySeries(nodes).length === 1
+                ? nodes
+                : undefined
+            }
+            drives={nodes[0]?.drives ?? []}
+          />
+        )}
+      </Card>
+      <Card
+        outlined
+        role="region"
+        className="v2-instance"
+        aria-labelledby="instance-title"
+      >
+        <h2 id="instance-title">实例信息</h2>
+        <dl>
           <div>
-            <dt>驱动器状态</dt>
+            <dt>部署形态</dt>
+            <dd>{multi ? "多节点" : nodes.length ? "单节点" : "—"}</dd>
+          </div>
+          <div>
+            <dt>服务版本</dt>
             <dd>
-              {counts.online} 在线 · {counts.offline} 离线 · {counts.abnormal}{" "}
-              异常
-              {counts.unknown > 0 && ` · ${counts.unknown} 未知`}
+              {versions.size > 1 ? "按节点查看" : nodes[0]?.version || "—"}
             </dd>
           </div>
           <div>
-            <dt>占用最高</dt>
-            <dd className="v2-storage-highest">
-              {mostUsed ? (
-                <>
-                  <span>
-                    {nodes.length > 1 &&
-                      mostUsed.endpoint &&
-                      `${mostUsed.endpoint} · `}
-                    {mostUsed.path || "未知路径"}
-                  </span>
-                  <span>
-                    {mostUsed.percent.toFixed(1)}% · 可用{" "}
-                    {bytes(mostUsed.available)}
-                  </span>
-                </>
-              ) : (
-                "—"
-              )}
+            <dt>运行时长</dt>
+            <dd>{multi ? "按节点查看" : uptime(nodes[0]?.uptimeSeconds)}</dd>
+          </div>
+          <div>
+            <dt>区域</dt>
+            <dd>{region || "默认"}</dd>
+          </div>
+          <div>
+            <dt>节点与驱动器</dt>
+            <dd>
+              {nodes.length} 个节点 · {driveCount} 个驱动器
             </dd>
           </div>
         </dl>
-      )}
-      {nodes.length > 1 && hasDrives ? (
-        nodes.map(({ endpoint, drives }, index) => (
-          <details className="v2-drive-node" key={endpoint || index}>
-            <summary>
-              {endpoint || "未知节点"}{" "}
-              <span className="v2-muted">{drives.length} 个驱动器</span>
-            </summary>
-            <DriveList drives={drives} />
-          </details>
-        ))
-      ) : (
-        <DriveList drives={nodes[0]?.drives ?? []} />
-      )}
-    </section>
+      </Card>
+    </div>
   );
 }

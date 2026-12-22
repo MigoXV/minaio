@@ -1,0 +1,88 @@
+--- a/api/user_objects.go
++++ b/api/user_objects.go
+@@ -753,7 +753,6 @@
+ func getDeleteMultiplePathsResponse(session *models.Principal, params objectApi.DeleteMultipleObjectsParams) *CodedAPIError {
+ 	ctx, cancel := context.WithCancel(params.HTTPRequest.Context())
+ 	defer cancel()
+-	var version string
+ 	var allVersions bool
+ 	var bypass bool
+ 	if params.AllVersions != nil {
+@@ -763,9 +762,7 @@
+ 		bypass = *params.Bypass
+ 	}
+ 	for i := 0; i < len(params.Files); i++ {
+-		if params.Files[i].VersionID != "" {
+-			version = params.Files[i].VersionID
+-		}
++		version := params.Files[i].VersionID
+ 		prefix := params.Files[i].Path
+ 		s3Client, err := newS3BucketClient(session, params.BucketName, prefix, getClientIP(params.HTTPRequest))
+ 		if err != nil {
+@@ -790,7 +787,7 @@
+ 	}
+ 
+ 	if recursive || allVersions {
+-		return deleteMultipleObjects(ctx, client, path, recursive, allVersions, bypass)
++		return deleteMultipleObjects(ctx, client, bucket, path, recursive, allVersions, bypass)
+ 	}
+ 
+ 	return deleteSingleObject(ctx, client, bucket, path, versionID, bypass)
+@@ -805,7 +802,7 @@
+ //
+ //	Use cases:
+ //	   * Remove objects recursively
+-func deleteMultipleObjects(ctx context.Context, client MCClient, path string, recursive, allVersions, isBypass bool) error {
++func deleteMultipleObjects(ctx context.Context, client MCClient, bucket, path string, recursive, allVersions, isBypass bool) error {
+ 	// Constants defined to make this code more readable
+ 	const (
+ 		isIncomplete   = false
+@@ -824,17 +821,25 @@
+ 	lctx, cancel := context.WithCancel(ctx)
+ 	defer cancel()
+ 
++	if path == "" || (recursive && !strings.HasSuffix(path, "/")) {
++		return errors.New("expected a non-empty object key or directory prefix")
++	}
+ 	contentCh := make(chan *mc.ClientContent)
++	listErr := make(chan error, 1)
+ 
+ 	go func() {
+ 		defer close(contentCh)
++		defer close(listErr)
+ 
+ 		for content := range client.list(lctx, listOpts) {
+ 			if content.Err != nil {
+-				continue
+-			}
+-
+-			if !strings.HasSuffix(getStandardizedURL(content.URL.Path), path) && !strings.HasSuffix(path, "/") {
++				listErr <- content.Err.Cause
++				return
++			}
++
++			// mc lists absolute /bucket/key paths. Never remove a suffix match.
++			key, ok := strings.CutPrefix(filepath.ToSlash(content.URL.Path), "/"+bucket+"/")
++			if !ok || (key != path && !(recursive && strings.HasPrefix(key, path))) {
+ 				continue
+ 			}
+ 
+@@ -846,13 +851,16 @@
+ 		}
+ 	}()
+ 
+-	for result := range client.remove(ctx, isIncomplete, isRemoveBucket, isBypass, forceDelete, contentCh) {
++	for result := range client.remove(lctx, isIncomplete, isRemoveBucket, isBypass, forceDelete, contentCh) {
+ 		if result.Err != nil {
+ 			return result.Err.Cause
+ 		}
+ 	}
+ 
+-	return nil
++	if err := <-listErr; err != nil {
++		return err
++	}
++	return ctx.Err()
+ }
+ 
+ func deleteSingleObject(ctx context.Context, client MCClient, bucket, object string, versionID string, isBypass bool) error {

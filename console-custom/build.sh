@@ -15,5 +15,5 @@ cd "$repo/.local/console-workspace/web-app"
 if [[ -n "${HTTPS_PROXY:-${https_proxy:-}}" ]]; then export YARN_HTTPS_PROXY="${HTTPS_PROXY:-$https_proxy}"; fi
 if [[ -n "${HTTP_PROXY:-${http_proxy:-}}" ]]; then export YARN_HTTP_PROXY="${HTTP_PROXY:-$http_proxy}"; fi
 node "$yarn_bin" install --immutable
-node "$repo/console-custom/patch-spectrogram.mjs"
-GENERATE_SOURCEMAP=false node "$yarn_bin" build
+node "$repo/console-custom/patch-mds.mjs"
+GENERATE_SOURCEMAP=false NODE_ENV=production BABEL_ENV=production node --require "$repo/console-custom/worker-public-path.cjs" node_modules/react-scripts/scripts/build.js

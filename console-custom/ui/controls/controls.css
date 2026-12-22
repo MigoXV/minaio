@@ -1,0 +1,504 @@
+/* Application-specific compositions of Mina UI primitives. */
+.mi-dialog-body form,
+.mi-dialog-body,
+.mina-command {
+  display: grid;
+  gap: 16px;
+  min-width: 0;
+  grid-template-columns: minmax(0, 1fr);
+}
+.mi-dialog-body :where(p, h3, dl) {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+.mi-dialog-body :where(form, label, .mi-field, .mi-input, .mi-select) {
+  min-width: 0;
+  max-width: 100%;
+}
+.mi-dialog-body :where(.mi-field, .mi-input, .mi-select, .mi-search) {
+  width: 100%;
+}
+.mi-dialog-body .v2-actions,
+.mi-dialog footer {
+  flex-wrap: wrap;
+}
+.mi-dialog-body form > .mi-button,
+.mi-dialog-body > .mi-button {
+  justify-self: start;
+}
+.mi-dialog-body .v2-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.mi-dialog-body .v2-upload-drop {
+  display: grid;
+  justify-items: center;
+  gap: 12px;
+  border: 1px dashed var(--mi-border-strong);
+  border-radius: 8px;
+  padding: 24px 12px;
+}
+.mi-dialog-body :where(.v2-table-wrap, .v2-upload-list) {
+  min-width: 0;
+  max-width: 100%;
+  overflow: auto;
+}
+.mi-dialog-body .v2-table {
+  min-width: 0;
+}
+.mi-dialog-body .v2-table .v2-actions {
+  gap: 4px;
+}
+.mi-dialog-body .v2-member-table td {
+  height: 44px;
+}
+.mi-dialog-body .v2-check {
+  gap: 8px;
+}
+.mi-dialog-body pre {
+  background: var(--mi-bg-primary);
+  border: 1px solid var(--mi-border);
+  border-radius: 6px;
+}
+.mi-dialog-description {
+  overflow-wrap: anywhere;
+}
+.mi-button.mina-inline {
+  --mi-av-control-h: 32px;
+  padding-inline: 5px;
+  font-size: 13px;
+  gap: 5px;
+  min-width: 0;
+}
+.mi-button[data-tone="danger"] {
+  color: var(--mi-av-danger);
+}
+.mi-button[aria-pressed="true"] {
+  background: var(--mi-selected);
+  color: var(--mi-text-primary);
+}
+.mi-button :is(svg, span) {
+  flex-shrink: 0;
+}
+.mi-button .v2-file-label {
+  flex-shrink: 1;
+  min-width: 0;
+}
+.v2-state.mi-card {
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  gap: 10px;
+  padding: 36px 16px;
+  color: var(--mi-text-secondary);
+}
+.v2-state.mi-card h2 {
+  font-size: 16px;
+  color: var(--mi-text-primary);
+}
+.v2-state.mi-card > svg {
+  width: 24px;
+  height: 24px;
+}
+.v2-state[role="alert"] > svg {
+  color: var(--mi-av-danger);
+}
+.v2-management .v2-table :is(td, th) {
+  padding-block: 4px;
+}
+.v2-management .v2-table td {
+  height: 44px;
+  font-size: 13px;
+  line-height: 20px;
+}
+.v2-management .v2-table th {
+  height: 36px;
+}
+.v2-management .v2-table .v2-actions {
+  gap: 4px;
+  flex-wrap: wrap;
+}
+.v2-management .v2-page-header h1 {
+  font-size: 24px;
+  font-weight: 500;
+  line-height: 32px;
+  letter-spacing: -0.02em;
+}
+.v2-management .v2-page-header p {
+  margin-top: 6px;
+  font-size: 13px;
+  line-height: 20px;
+}
+.v2-management .mi-tab-panel {
+  padding-top: 18px;
+}
+.v2-management .mi-tab-panel[hidden],
+.mi-tab-panel:empty {
+  display: none;
+}
+.v2-management .v2-record-filter .mi-search {
+  min-width: 0;
+}
+.mina-siblings {
+  display: grid;
+  min-width: 160px;
+  max-width: 100%;
+}
+.mina-siblings .mi-button,
+.v2-prefix-options .mi-button {
+  justify-content: start;
+  --mi-av-control-h: 36px;
+  padding-inline: 10px;
+  overflow-wrap: anywhere;
+  text-align: start;
+}
+.mina-siblings [aria-current="true"] {
+  background: var(--mi-selected);
+}
+.mina-siblings .mi-button svg {
+  margin-inline-start: auto;
+}
+.mina-command .mi-search {
+  width: 100%;
+}
+.mina-command [role="listbox"] {
+  max-height: min(380px, 48dvh);
+  overflow-y: auto;
+}
+.mina-command .mi-list-row {
+  padding: 0;
+}
+.mina-command .mi-button {
+  justify-content: flex-start;
+  width: 100%;
+  text-align: start;
+  overflow-wrap: anywhere;
+}
+.mina-progress {
+  height: 4px;
+  overflow: hidden;
+  border-radius: 3px;
+  background: var(--mi-border);
+}
+.mina-progress span {
+  display: block;
+  height: 100%;
+  background: var(--mi-accent-muted);
+  transition: width 0.14s;
+}
+.mina-route-progress {
+  position: fixed;
+  z-index: 51;
+  inset: 0 0 auto;
+}
+.mina-detail header h2 {
+  font-size: 16px;
+  margin: 0;
+}
+.mina-detail .v2-detail-primary-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.mina-detail :is(dd, dt, h3) {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+.mina-detail .v2-object-properties {
+  font-size: 13px;
+  line-height: 20px;
+}
+.v2-management details summary,
+.v2-object-properties summary {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  list-style: none;
+  cursor: pointer;
+  color: var(--mi-text-primary);
+  min-height: 40px;
+}
+.v2-management details summary::-webkit-details-marker,
+.v2-object-properties summary::-webkit-details-marker {
+  display: none;
+}
+:is(.v2-management details, .v2-object-properties details)
+  summary:not(:has(svg))::after {
+  content: "";
+  width: 7px;
+  height: 7px;
+  transform: rotate(45deg);
+  margin-inline-start: auto;
+  margin-right: 5px;
+  border: solid currentColor;
+  border-width: 0 1.5px 1.5px 0;
+}
+:is(.v2-management details, .v2-object-properties details)[open]
+  summary:not(:has(svg))::after {
+  transform: rotate(225deg);
+}
+.mina-editor {
+  display: grid;
+  gap: 6px;
+  min-width: 0;
+}
+.mina-textarea.mi-input {
+  display: block;
+  width: 100%;
+  min-height: 108px;
+  height: auto;
+  line-height: 1.6;
+  resize: vertical;
+  padding: 12px;
+  white-space: pre-wrap;
+}
+.mina-editor-frame {
+  min-width: 0;
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  border: 1px solid var(--mi-input-border);
+  border-radius: 6px;
+  overflow: hidden;
+}
+.mina-editor-frame:focus-within {
+  border-color: var(--mi-input-border-focus);
+  box-shadow: 0 0 0 1px var(--mi-input-border-focus);
+}
+.mina-editor-frame:has([aria-invalid="true"]) {
+  border-color: var(--mi-av-danger);
+}
+.mina-editor-frame > div,
+.mina-editor-frame textarea.mi-input {
+  font:
+    13px/21px "IBM Plex Mono",
+    monospace;
+  white-space: pre;
+  tab-size: 2;
+  padding: 12px;
+}
+.mina-editor-frame > div {
+  min-height: 0;
+  height: 0;
+  min-height: 100%;
+  overflow: hidden;
+  background: var(--mi-hover);
+  user-select: none;
+  color: var(--mi-text-secondary);
+  text-align: right;
+}
+.mina-editor-frame textarea.mi-input {
+  min-height: 168px;
+  height: clamp(180px, 31dvh, 350px);
+  border: 0;
+  outline: none;
+  box-shadow: none;
+}
+.mina-datetime {
+  display: grid;
+  gap: 8px;
+}
+.mina-datetime > div {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.mina-datetime .mi-select {
+  flex: 1;
+  min-width: 0;
+  padding-inline: 8px;
+}
+.mina-datetime .mi-button {
+  flex: none;
+}
+.mina-calendar {
+  width: min(284px, calc(100vw - 44px));
+  padding: 4px;
+}
+.mina-calendar header {
+  display: grid;
+  grid-template-columns: 36px 1fr 1fr 36px;
+  align-items: center;
+  gap: 4px;
+}
+.mina-calendar header :is(input, .mi-select) {
+  width: 100%;
+  min-width: 0;
+  padding: 4px 6px;
+}
+.mina-days {
+  display: grid;
+  grid-template-columns: repeat(7, minmax(0, 1fr));
+  text-align: center;
+  gap: 2px;
+  margin-top: 10px;
+}
+.mina-days .mi-button {
+  --mi-av-control-h: 34px;
+  padding: 0;
+}
+.mina-days :is(span, [data-outside="true"]) {
+  color: var(--mi-text-secondary);
+  font-size: 12px;
+}
+.v2-preview .mi-button,
+.v2-browser .mi-button,
+.v2-browser .mi-input {
+  --mi-av-control-h: 32px;
+}
+.v2-preview .mi-select {
+  min-width: 0;
+  width: auto;
+  min-height: 32px;
+  height: 32px;
+  padding-inline: 8px;
+}
+.v2-preview .mi-tab-list {
+  padding-block: 0;
+}
+.v2-preview .mina-selection {
+  margin: 6px 0 12px;
+}
+.v2-browser .v2-object-filter {
+  min-width: 0;
+}
+.v2-browser .v2-object-filter .mi-search {
+  width: 100%;
+}
+.v2-browser .v2-object-toolbar .v2-object-filter input {
+  padding-inline-start: 36px;
+}
+@media (max-width: 700px) {
+  .v2-browser .mi-button,
+  .v2-browser .mi-input,
+  .mina-detail .mi-button {
+    --mi-av-control-h: 40px;
+  }
+  .v2-management .v2-page-header h1 {
+    font-size: 22px;
+    line-height: 28px;
+  }
+  .v2-management .v2-record-filter .mi-search {
+    flex: 1;
+  }
+  .v2-management .v2-management-records tbody td {
+    height: auto;
+    padding: 0;
+  }
+  .v2-management
+    .v2-management-records
+    tbody
+    td:not(:first-child, :last-child) {
+    font-size: 12px;
+    line-height: 18px;
+  }
+  .v2-management .mi-tab-list {
+    gap: 4px;
+    justify-content: space-between;
+  }
+  .v2-management .mi-tab-list button {
+    flex: 1;
+    min-width: 0;
+    white-space: nowrap;
+    padding-inline: 2px;
+  }
+  .mi-drawer .mi-dialog-body {
+    padding: 0;
+  }
+  .mi-drawer .mina-detail {
+    padding-bottom: env(safe-area-inset-bottom);
+  }
+  .mi-drawer .mina-detail .v2-object-properties {
+    overflow: visible;
+  }
+  .mi-drawer footer .mi-button {
+    flex: 1 1 auto;
+  }
+  .mi-drawer .mi-dialog-body .v2-table :is(td, th) {
+    padding: 5px 4px;
+    overflow-wrap: anywhere;
+  }
+  .mi-drawer .mi-dialog-body .v2-data {
+    grid-template-columns: minmax(72px, 30%) minmax(0, 1fr);
+  }
+  .mi-drawer .mi-dialog-body .v2-table :is(.v2-actions, .mi-button) {
+    white-space: normal;
+  }
+  .mina-editor-frame textarea.mi-input {
+    height: 220px;
+  }
+}
+
+.v2-files .mi-button.v2-file-name {
+  font-size: 14px;
+}
+.v2-preview .v2-transport .v2-speed {
+  min-width: 76px;
+}
+.v2-preview .v2-volume .mi-slider {
+  flex: 0 0 76px;
+}
+@media (max-width: 700px) {
+  .mi-drawer
+    .mi-dialog-body
+    :is(.mina-versions, .v2-member-table)
+    :is(colgroup, thead) {
+    display: none;
+  }
+  .mi-drawer
+    .mi-dialog-body
+    :is(
+      .mina-versions,
+      .v2-member-table,
+      .mina-versions tbody,
+      .v2-member-table tbody
+    ) {
+    display: block;
+  }
+  .mi-drawer .mi-dialog-body :is(.mina-versions, .v2-member-table) tr {
+    display: grid;
+    grid-template-columns: 1fr auto auto;
+    align-items: center;
+    gap: 2px 8px;
+    border-bottom: 1px solid var(--mi-border);
+    padding-block: 8px;
+  }
+  .mi-drawer .mi-dialog-body :is(.mina-versions, .v2-member-table) td {
+    grid-row: 2;
+    height: auto;
+    border: 0;
+    padding: 0;
+    font-size: 12px;
+    color: var(--mi-text-secondary);
+  }
+  .mi-drawer
+    .mi-dialog-body
+    :is(.mina-versions, .v2-member-table)
+    td:first-child {
+    grid-row: 1;
+    grid-column: 1/3;
+    font-size: 14px;
+    color: var(--mi-text-primary);
+  }
+  .mi-drawer .mi-dialog-body .v2-member-table td:last-child {
+    grid-column: 3;
+    grid-row: 1/3;
+  }
+  .mi-drawer .mi-dialog-body .mina-versions td:last-child {
+    grid-column: 2/4;
+  }
+  .v2-preview .v2-volume .mi-slider {
+    flex-basis: 62px;
+  }
+}
+
+.mi-search input[type="search"]::-webkit-search-cancel-button {
+  -webkit-appearance: none;
+  cursor: pointer;
+  width: 16px;
+  height: 16px;
+  background: var(--mi-text-secondary);
+  mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath d='m3 3 10 10m0-10L3 13' stroke='black' stroke-width='1.5' stroke-linecap='round'/%3E%3C/svg%3E")
+    center/contain no-repeat;
+}

@@ -43,7 +43,7 @@ try {
   assert.equal((await request('/api/v1/manage/users', 'POST', {name: user, password: 'synthetic-pass-123'}, 'http://evil.invalid')).status, 403);
   const overview = await request('/api/v1/manage/overview');
   assert.equal(overview.status, 200);
-  assert.deepEqual(Object.keys(overview.body).sort(), ['domain', 'mode', 'region', 'servers', 'storageNodes']);
+  assert.deepEqual(Object.keys(overview.body).sort(), ['bucketCount', 'deleteMarkerCount', 'domain', 'mode', 'objectBytes', 'objectCount', 'region', 'servers', 'storageNodes', 'versionCount']);
   assert.equal(overview.body.servers, 1);
   assert.equal(overview.body.storageNodes.length, 1);
   assert.equal(overview.body.storageNodes[0].drives.length, 1);
@@ -55,7 +55,18 @@ try {
   }, '', [200], 'us-east-1');
   const chunks = [];
   for await (const chunk of infoResponse) chunks.push(chunk);
-  const [reported] = JSON.parse(Buffer.concat(chunks)).servers[0].drives;
+  const raw = JSON.parse(Buffer.concat(chunks));
+  const [reported] = raw.servers[0].drives;
+  const [node] = overview.body.storageNodes;
+  assert.deepEqual(Object.keys(node).sort(), ['drives', 'endpoint', 'state', 'uptimeSeconds', 'version']);
+  assert.equal(node.state, 'online');
+  assert.equal(node.version, raw.servers[0].version || null);
+  assert.ok(Number.isInteger(node.uptimeSeconds) && node.uptimeSeconds >= 0);
+  assert.ok(Math.abs(node.uptimeSeconds - (raw.servers[0].uptime || 0)) <= 5);
+  for (const [field, source] of Object.entries({bucketCount:'buckets', objectCount:'objects', objectBytes:'usage', versionCount:'versions', deleteMarkerCount:'deletemarkers'})) {
+    const unavailable = raw[source].error || (source === 'versions' && raw.objects.error);
+    assert.equal(overview.body[field], unavailable ? null : raw[source][field === 'objectBytes' ? 'size' : 'count']);
+  }
   assert.equal(drive.path, reported.path);
   const {totalBytes, usedBytes, availableBytes} = drive.capacity;
   assert.equal(totalBytes, reported.totalspace);
@@ -113,7 +124,11 @@ try {
   assert.equal((await request(`/api/v1/manage/buckets/${bucket}/policy`)).status, 200);
   assert.equal((await request(`/api/v1/manage/buckets/${bucket}/policy`, 'PUT', {policy: JSON.stringify({Version: '2012-10-17', Statement: [{Effect: 'Allow', Principal: '*', Action: 's3:GetObject', Resource: `arn:aws:s3:::${bucket}/preview/*`}]})})).status, 200);
   assert.ok((await request(`/api/v1/manage/buckets/${bucket}/policy`)).body.policy.includes('preview'));
-  assert.equal((await request(`/api/v1/manage/buckets/${bucket}/policy`, 'PUT', {policy: ''})).status, 200);
+  const policyPath = `/api/v1/manage/buckets/${bucket}/policy`;
+  assert.equal((await request(policyPath, 'PUT', {policy: ''})).status, 400);
+  assert.ok((await request(policyPath)).body.policy.includes('preview'));
+  assert.equal((await request(policyPath, 'DELETE')).status, 200);
+  assert.equal((await request(policyPath)).body.policy, '');
   console.log('PASS isolated management: session, CSRF, least privilege, disk capacity, IAM, keys, bucket policy/versioning, config help');
 } finally {
   if (cookie) {

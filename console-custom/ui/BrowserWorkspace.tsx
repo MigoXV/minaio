@@ -1,4 +1,14 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
+import { ChevronLeft, ChevronRight } from "lucide-react";
+import { Form, LocalDateTime } from "custom/controls/Forms";
+import {
+  Button,
+  ContextMenu,
+  Input,
+  SearchInput,
+  Checkbox,
+  Select,
+} from "@eacsu/mina-ui";
 import React, {
   useCallback,
   useEffect,
@@ -7,7 +17,7 @@ import React, {
   useRef,
   useState,
 } from "react";
-import BucketCard from "./BucketCard";
+import BucketDirectory from "./BucketDirectory";
 import { useLocation, useNavigate } from "react-router-dom";
 import { useSelector } from "react-redux";
 import { AppState } from "../store";
@@ -18,7 +28,6 @@ import { Bucket, BucketObject } from "../api/consoleApi";
 import { hasPermission } from "../common/SecureComponent";
 import {
   Modal,
-  PageHeader,
   State,
   FieldLabel,
   V2Icon,
@@ -26,6 +35,12 @@ import {
   shortDate,
   errorMessage,
 } from "./V2";
+import {
+  expiryChoices,
+  expiryLabel,
+  shareLimit,
+  localTimestamp,
+} from "./objectActions";
 import ObjectUpload from "./ObjectUpload";
 import ObjectPreview from "./ObjectPreview";
 import ObjectBreadcrumbs from "./ObjectBreadcrumbs";
@@ -36,7 +51,7 @@ import {
   objectBrowserPath,
   subscribeObjectList,
 } from "./objectListing";
-import Icon from "./Icon";
+
 import "./objectWorkspace.css";
 export function objectURL(
   bucket: string,
@@ -96,9 +111,16 @@ export default function BrowserWorkspace() {
     [versions, setVersions] = useState<Item[]>([]),
     [chosenVersion, setChosenVersion] = useState<Item | null>(null),
     [allVersions, setAllVersions] = useState(false);
+  const [slow, setSlow] = useState(false);
+  useEffect(() => {
+    if (!loading || !bucket) return;
+    const timer = window.setTimeout(() => setSlow(true), 800);
+    return () => window.clearTimeout(timer);
+  }, [loading, bucket, prefix, revision, rewind]);
+  const [targets, setTargets] = useState<Item[]>([]);
   const [tags, setTags] = useState<Array<[string, string]>>([]),
     [expires, setExpires] = useState("3600"),
-    [maxExpiry, setMaxExpiry] = useState(604800),
+    [maxExpiry, setMaxExpiry] = useState(0),
     [share, setShare] = useState("");
   const epoch = useRef(0);
   const objectLayout = useRef<HTMLDivElement>(null);
@@ -107,8 +129,14 @@ export default function BrowserWorkspace() {
   const workspace = useRef<HTMLElement>(null);
   const detailPreview = useRef<HTMLButtonElement>(null);
   const previewTrigger = useRef<HTMLButtonElement | null>(null);
+  const anonymous = useSelector((s: AppState) => s.system.anonymousMode);
   const session = useSelector((s: AppState) => s.console.session);
   const can = (action: string, name = prefix) => {
+    if (anonymous)
+      return (
+        !!bucket &&
+        ["s3:GetObject", "s3:PutObject", "s3:ListBucket"].includes(action)
+      );
     const resource = bucket ? (name ? bucket + "/" + name : bucket) : "*";
     if (resource === "*") return hasPermission("*", [action]);
     const scopeResource = /s3:(ListBucket|GetBucket)/.test(action)
@@ -132,7 +160,10 @@ export default function BrowserWorkspace() {
   const refresh = useCallback(() => setRevision((x) => x + 1), []);
   const go = (b: string, p = "") => navigate(objectBrowserPath(b, p));
   const showDetails = (object: Item, trigger: HTMLButtonElement) => {
-    detailTrigger.current = trigger;
+    detailTrigger.current =
+      trigger
+        .closest("tr")
+        ?.querySelector<HTMLButtonElement>(".v2-file-name") ?? trigger;
     setDetailsState("open");
     setDetail(object);
   };
@@ -174,9 +205,19 @@ export default function BrowserWorkspace() {
     );
   };
   const choosePreview = (object: Item, trigger: HTMLButtonElement) => {
+    if (!canPreviewObject(object)) {
+      setNotice(
+        object.is_delete_marker
+          ? "删除标记没有可预览的内容。"
+          : "当前账户没有读取此对象的权限。",
+      );
+      return;
+    }
+    setNotice("");
     previewTrigger.current =
-      trigger.closest("tr")?.querySelector<HTMLButtonElement>(".v2-file-name") ??
-      null;
+      trigger
+        .closest("tr")
+        ?.querySelector<HTMLButtonElement>(".v2-file-name") ?? null;
     setPreview(object);
   };
   const closePreview = () => {
@@ -201,7 +242,7 @@ export default function BrowserWorkspace() {
     previewTrigger.current = null;
     const target = trigger?.isConnected
       ? trigger
-      : detailPreview.current ?? objectRecords.current;
+      : (detailPreview.current ?? objectRecords.current);
     target?.focus({ preventScroll: true });
   }, [previewOpen]);
   useLayoutEffect(() => {
@@ -211,8 +252,20 @@ export default function BrowserWorkspace() {
     setDetailsState("closed");
     setPage(0);
     setRewind("");
+    setNotice("");
+    ++epoch.current;
+    setDialog("");
+    setBusy(false);
   }, [bucket, prefix, location.pathname]);
   useEffect(() => {
+    if (anonymous) {
+      setBuckets(bucket ? [{ name: bucket }] : []);
+      if (!bucket) {
+        setLoading(false);
+        setError("请打开带有存储桶名称的分享链接。");
+      }
+      return;
+    }
     let alive = true;
     if (!bucket) {
       setLoading(true);
@@ -232,9 +285,10 @@ export default function BrowserWorkspace() {
     return () => {
       alive = false;
     };
-  }, [bucket, revision]);
+  }, [bucket, revision, anonymous]);
   useLayoutEffect(() => {
     if (!bucket) return;
+    setSlow(false);
     setLoading(true);
     setError("");
     setDenied(false);
@@ -340,10 +394,7 @@ export default function BrowserWorkspace() {
   useEffect(() => {
     if (!loading && page !== currentPage) setPage(currentPage);
   }, [loading, page, currentPage]);
-  const filteredBuckets = buckets.filter((b) =>
-      b.name.toLowerCase().includes(filter.toLowerCase()),
-    ),
-    bucketInfo = buckets.find((b) => b.name === bucket);
+  const bucketInfo = buckets.find((b) => b.name === bucket);
   const objectBytes = useMemo(
     () => records.reduce((sum, object) => sum + (object.size || 0), 0),
     [records],
@@ -367,18 +418,28 @@ export default function BrowserWorkspace() {
       if (id === epoch.current) setBusy(false);
     }
   };
-  const copyShare = () =>
-    navigator.clipboard
-      .writeText(share)
-      .then(() => {
+  const copyShare = async () => {
+    if (!share || busy) return;
+    const id = epoch.current;
+    try {
+      await navigator.clipboard.writeText(share);
+      if (id === epoch.current) {
         setCopied(true);
         setDialogError("");
-      })
-      .catch(() => setDialogError("无法自动复制，请选择链接手动复制。"));
+      }
+    } catch {
+      if (id === epoch.current)
+        setDialogError("无法自动复制，请选择链接手动复制。");
+    }
+  };
   const open = async (kind: string, initial = "") => {
     const id = ++epoch.current;
     setDialog(kind);
-    setValue(initial);
+    setValue(
+      kind === "rewind"
+        ? localTimestamp(rewind ? new Date(rewind) : new Date())
+        : initial,
+    );
     setDialogError("");
     setShare("");
     setCopied(false);
@@ -393,11 +454,13 @@ export default function BrowserWorkspace() {
     if (kind === "share")
       try {
         setBusy(true);
+        setMaxExpiry(0);
         const r = await api.buckets.getMaxShareLinkExp();
         if (id === epoch.current) {
-          setMaxExpiry(r.data.exp);
-          setExpires(String(Math.min(604800, r.data.exp)));
-          await generateShare(String(Math.min(604800, r.data.exp)), id);
+          const limit = shareLimit(r.data.exp);
+          setMaxExpiry(limit);
+          setExpires(String(limit));
+          await generateShare(String(limit), id);
         }
       } catch (e) {
         if (id === epoch.current) {
@@ -428,15 +491,18 @@ export default function BrowserWorkspace() {
   };
   const close = () => {
     epoch.current++;
+    setBusy(false);
     setDialog("");
     setDialogError("");
   };
   const task = async (fn: () => Promise<any>, after?: () => void) => {
     if (busy) return;
+    const id = epoch.current;
     setBusy(true);
     setDialogError("");
     try {
       await fn();
+      if (id !== epoch.current) return;
       if (after) after();
       else {
         close();
@@ -444,9 +510,9 @@ export default function BrowserWorkspace() {
         setNotice("操作已完成");
       }
     } catch (e) {
-      setDialogError(errorMessage(e));
+      if (id === epoch.current) setDialogError(errorMessage(e));
     } finally {
-      setBusy(false);
+      if (id === epoch.current) setBusy(false);
     }
   };
   const download = (o = detail) => {
@@ -488,19 +554,80 @@ export default function BrowserWorkspace() {
       setError(errorMessage(e));
     }
   };
+  const confirmDelete = (items: Item[]) => {
+    if (!items.length || items.some((item) => !item.name)) return;
+    setTargets(
+      items.map(({ name, size, version_id }) => ({ name, size, version_id })),
+    );
+    void open("delete");
+  };
+  const removeTargets = async () => {
+    if (busy || !targets.length) return;
+    const id = epoch.current;
+    setBusy(true);
+    setDialogError("");
+    const failed: Item[] = [];
+    const removed = new Set<string>();
+    let firstError = "";
+    for (const item of targets) {
+      const path = item.name!;
+      try {
+        // A single batch stops at the first error without per-key results.
+        await api.buckets.deleteMultipleObjects(
+          bucket,
+          [
+            {
+              path,
+              recursive: path.endsWith("/"),
+              versionID: allVersions ? undefined : item.version_id,
+            },
+          ],
+          { all_versions: allVersions },
+        );
+        removed.add(path);
+      } catch (e) {
+        failed.push(item);
+        firstError ||= errorMessage(e);
+      }
+    }
+    if (id !== epoch.current) return;
+    setBusy(false);
+    setSelected((previous) => previous.filter((key) => !removed.has(key)));
+    if (detail?.name && removed.has(detail.name)) {
+      setDetail(null);
+      setDetailsState("closed");
+    }
+    refresh();
+    setTargets(failed);
+    if (failed.length) {
+      setDialogError(
+        "已删除 " +
+          removed.size +
+          " 项，以下 " +
+          failed.length +
+          " 项未确认完成。目录可能已部分删除，请核对后重试。" +
+          firstError,
+      );
+    } else {
+      close();
+      setNotice("已删除所选对象");
+    }
+  };
   const submit = () => {
-    if (dialog === "bucket")
-      return task(() => api.buckets.makeBucket({ name: value }));
     if (dialog === "path") {
       const clean = value.split("/").filter(Boolean).join("/");
-      if (!clean) return;
+      if (!clean) return setDialogError("请输入路径名称。");
       go(bucket, prefix + clean + "/");
       close();
       return;
     }
     if (dialog === "rewind") {
       const date = new Date(value);
-      if (!Number.isFinite(date.getTime())) return;
+      if (!Number.isFinite(date.getTime()) || date.getTime() > Date.now())
+        return setDialogError("请选择当前时间或更早的本地时间。");
+      setSelected([]);
+      setDetail(null);
+      setDetailsState("closed");
       setRewind(date.toISOString());
       close();
       return;
@@ -519,32 +646,7 @@ export default function BrowserWorkspace() {
         ),
       );
     }
-    if (dialog === "delete")
-      return task(
-        () =>
-          api.buckets.deleteMultipleObjects(
-            bucket,
-            (selected.length
-              ? selected
-              : detail?.name
-                ? [detail.name]
-                : []
-            ).map((path) => ({
-              path,
-              recursive: path.endsWith("/"),
-              versionID: detail?.name === path ? detail.version_id : undefined,
-            })),
-            { all_versions: allVersions },
-          ),
-        () => {
-          close();
-          setSelected([]);
-          setDetail(null);
-          setDetailsState("closed");
-          refresh();
-          setNotice("已删除所选对象");
-        },
-      );
+    if (dialog === "delete") return removeTargets();
     if (dialog === "restore" && chosenVersion?.name)
       return task(() =>
         api.buckets.putObjectRestore(bucket, {
@@ -554,14 +656,15 @@ export default function BrowserWorkspace() {
       );
   };
   const text = (label: string, fn: () => void, disabled = false) => (
-    <button
+    <Button
       type="button"
-      className="v2-text-button"
+      variant="ghost"
+      className="mina-inline"
       disabled={disabled}
       onClick={fn}
     >
       {label}
-    </button>
+    </Button>
   );
   const sortHead = (key: typeof sort.key, label: string) => (
     <th
@@ -570,9 +673,10 @@ export default function BrowserWorkspace() {
         sort.key === key ? (sort.desc ? "descending" : "ascending") : undefined
       }
     >
-      <button
+      <Button
         type="button"
-        className="v2-text-button v2-file-sort"
+        variant="ghost"
+        className="mina-inline v2-file-sort"
         onClick={() =>
           setSort({ key, desc: sort.key === key ? !sort.desc : false })
         }
@@ -583,7 +687,7 @@ export default function BrowserWorkspace() {
             <V2Icon name="objectSort" />
           </span>
         )}
-      </button>
+      </Button>
     </th>
   );
   const allSelected =
@@ -591,9 +695,8 @@ export default function BrowserWorkspace() {
     visible.every((item) => selected.includes(item.name || ""));
   const someSelected =
     !allSelected && visible.some((item) => selected.includes(item.name || ""));
-  const selectedSize = records
-    .filter((o) => selected.includes(o.name || ""))
-    .reduce((s, o) => s + (o.size || 0), 0);
+  const selectedItems = records.filter((o) => selected.includes(o.name || ""));
+  const selectedSize = selectedItems.reduce((s, o) => s + (o.size || 0), 0);
   const detailType = String(
     metadata["Content-Type"] ||
       metadata["content-type"] ||
@@ -618,10 +721,22 @@ export default function BrowserWorkspace() {
   };
   const previous = adjacentPreview(-1);
   const next = adjacentPreview(1);
+  if (!bucket)
+    return (
+      <BucketDirectory
+        buckets={buckets}
+        loading={loading}
+        error={error}
+        refresh={refresh}
+        canCreate={can("s3:CreateBucket")}
+        requestCreate={location.state?.createBucket === true}
+      />
+    );
   return (
     <>
       {previewOpen && (
         <ObjectPreview
+          key={JSON.stringify([bucket, previewName, previewObject.version_id])}
           bucket={bucket}
           object={previewObject}
           loading={loading && !previewRecord}
@@ -634,84 +749,66 @@ export default function BrowserWorkspace() {
       <main
         ref={workspace}
         className={
-          bucket
-            ? "v2-page v2-browser" +
-              (detailsState === "open" ? " v2-with-details" : "")
-            : "v2-page v2-buckets"
+          "v2-page v2-browser" +
+          (detailsState === "open" ? " v2-with-details" : "")
         }
         data-list-pending={bucket && loading ? true : undefined}
       >
-        {bucket ? (
-          <ObjectBreadcrumbs
-            key={location.pathname}
-            bucket={bucket}
-            prefix={prefix}
-            buckets={buckets}
-            grants={session?.allowResources}
-            go={go}
-          />
-        ) : (
-          <PageHeader
-            title="存储桶"
-            description="浏览对象，或查看存储桶配置。"
-            actions={
-              <button
-                className="av-button av-primary"
-                disabled={!can("s3:CreateBucket")}
-                onClick={() => open("bucket")}
-              >
-                创建存储桶
-              </button>
-            }
-          />
-        )}
-        <div className={"v2-toolbar" + (bucket ? " v2-object-toolbar" : "")}>
+        <ObjectBreadcrumbs
+          key={location.pathname}
+          bucket={bucket}
+          prefix={prefix}
+          buckets={buckets}
+          grants={session?.allowResources}
+          go={go}
+        />
+        <div className="v2-toolbar v2-object-toolbar">
           <label className="v2-object-filter">
-            {bucket && <Icon name="search" />}
-            <input
-              className="av-field"
-              aria-label={bucket ? "筛选对象" : "筛选存储桶"}
-              placeholder={bucket ? "筛选对象" : "筛选存储桶"}
+            <SearchInput
+              aria-label="筛选对象"
+              placeholder="筛选对象"
               value={filter}
               onChange={(event) => setFilter(event.target.value)}
             />
           </label>
-          {bucket && (
-            <>
-              <span className="v2-object-count">
-                {bucketInfo?.access?.toLowerCase() === "private" && "私有 · "}
-                {records.length} 个对象 · {bytes(objectBytes)}
-              </span>
-              <span className="v2-object-toolbar-gap" />
-              <WorkspacePopover
-                className="av-button av-ghost v2-object-more"
-                label="更多操作"
-                align="end"
-                trigger={
-                  <>
-                    <span>更多操作</span>
-                    <V2Icon name="more" />
-                  </>
-                }
-              >
-                {text("刷新", refresh, loading)}
-                {text("新建路径", () => open("path"), !can("s3:PutObject"))}
-                {text(
-                  "历史回溯",
-                  () => open("rewind"),
-                  !can("s3:ListBucketVersions"),
-                )}
-                {rewind && text("退出回溯", () => setRewind(""))}
-              </WorkspacePopover>
-              <button
-                className="av-button av-primary v2-object-upload"
-                disabled={!can("s3:PutObject")}
-                onClick={() => open("upload")}
-              >
-                上传
-              </button>
-            </>
-          )}
+          <span className="v2-object-count">
+            {bucketInfo?.access?.toLowerCase() === "private" && "私有 · "}
+            {records.length} 个对象 · {bytes(objectBytes)}
+          </span>
+          <span className="v2-object-toolbar-gap" />
+          <WorkspacePopover
+            className="v2-object-more"
+            label="更多操作"
+            trigger={
+              <>
+                <span>更多操作</span>
+                <V2Icon name="more" />
+              </>
+            }
+          >
+            {text("刷新", refresh, loading)}
+            {text("新建路径", () => open("path"), !can("s3:PutObject"))}
+            {text(
+              "历史回溯",
+              () => open("rewind"),
+              !can("s3:ListBucketVersions"),
+            )}
+            {rewind &&
+              text("退出回溯", () => {
+                setSelected([]);
+                setDetail(null);
+                setDetailsState("closed");
+                setRewind("");
+              })}
+          </WorkspacePopover>
+          <Button
+            variant="primary"
+            className="v2-object-upload"
+            disabled={!can("s3:PutObject")}
+            onClick={() => open("upload")}
+          >
+            上传
+          </Button>
         </div>
         {notice && (
           <p className="v2-notice" role="status">
@@ -720,54 +817,24 @@ export default function BrowserWorkspace() {
         )}
         {rewind && (
           <p className="v2-notice">
-            历史快照 · {shortDate(rewind)}。恢复版本后才会修改当前对象。
+            历史快照 · {localTimestamp(new Date(rewind)).replace("T", " ")}
+            （本地时间）
           </p>
         )}
         {error ? (
           <State
-            title={
-              denied ? "没有访问权限" : bucket ? "对象读取失败" : "无法加载内容"
-            }
+            title={denied ? "没有访问权限" : "对象读取失败"}
             error
             action={
-              <button
-                className="av-button"
-                onClick={denied ? () => go("") : refresh}
-              >
+              <Button onClick={denied ? () => go("") : refresh}>
                 {denied ? "返回存储桶" : "重新加载"}
-              </button>
+              </Button>
             }
           >
             {denied
               ? "当前账户无法读取此存储桶，请联系管理员核对策略。"
               : error}
           </State>
-        ) : !bucket ? (
-          <>
-            <div className="v2-bucket-list">
-              <div className="v2-bucket-grid">
-                {filteredBuckets.map((entry) => (
-                  <BucketCard key={entry.name} bucket={entry} />
-                ))}
-              </div>
-              <p className="v2-bucket-count v2-muted">
-                {filteredBuckets.length} 个存储桶
-              </p>
-            </div>
-            {!filteredBuckets.length && (
-              <State
-                title={
-                  loading
-                    ? "正在加载…"
-                    : filter
-                      ? "没有匹配的存储桶"
-                      : "尚未创建存储桶"
-                }
-              >
-                {filter ? "尝试其他名称。" : "创建存储桶以开始存储对象。"}
-              </State>
-            )}
-          </>
         ) : (
           <div
             ref={objectLayout}
@@ -785,8 +852,7 @@ export default function BrowserWorkspace() {
                 <thead>
                   <tr>
                     <th>
-                      <input
-                        type="checkbox"
+                      <Checkbox
                         aria-label="选择全部对象"
                         checked={allSelected}
                         ref={(input) => {
@@ -832,8 +898,7 @@ export default function BrowserWorkspace() {
                           aria-selected={checked}
                         >
                           <td role="cell">
-                            <input
-                              type="checkbox"
+                            <Checkbox
                               aria-label={"选择 " + name}
                               checked={checked}
                               onChange={(event) =>
@@ -846,33 +911,21 @@ export default function BrowserWorkspace() {
                             />
                           </td>
                           <td role="cell">
-                            <button
-                              type="button"
-                              className="v2-text-button v2-file-name"
-                              title={label}
-                              aria-expanded={
-                                folder
-                                  ? undefined
-                                  : detailsState === "open" &&
-                                    detail?.name === name
+                            <ObjectName
+                              folder={folder}
+                              label={label}
+                              audio={audio}
+                              canRead={canPreview}
+                              onPreview={(trigger) =>
+                                choosePreview(object, trigger)
                               }
-                              onClick={(event) =>
-                                folder
-                                  ? go(bucket, name)
-                                  : showDetails(object, event.currentTarget)
+                              onDetails={(trigger) =>
+                                showDetails(object, trigger)
                               }
-                            >
-                              <V2Icon
-                                name={
-                                  folder
-                                    ? "folder"
-                                    : audio
-                                      ? "objectAudio"
-                                      : "file"
-                                }
-                              />
-                              <span className="v2-file-label">{label}</span>
-                            </button>
+                              onDownload={() => download(object)}
+                              onEnter={() => go(bucket, name)}
+                            />
+
                             <small className="v2-file-secondary">
                               {folder
                                 ? "目录"
@@ -891,9 +944,10 @@ export default function BrowserWorkspace() {
                                 className="v2-actions v2-file-desktop-actions"
                                 data-active={actionsActive || undefined}
                               >
-                                <button
+                                <Button
                                   type="button"
-                                  className="v2-text-button"
+                                  variant="ghost"
+                                  className="mina-inline"
                                   disabled={!canPreview}
                                   onClick={(event) =>
                                     choosePreview(object, event.currentTarget)
@@ -901,22 +955,24 @@ export default function BrowserWorkspace() {
                                 >
                                   <V2Icon name="objectPlay" />
                                   {audio ? "试听" : "预览"}
-                                </button>
-                                <button
+                                </Button>
+                                <Button
                                   type="button"
-                                  className="v2-text-button"
+                                  variant="ghost"
+                                  className="mina-inline"
                                   onClick={(event) =>
                                     showDetails(object, event.currentTarget)
                                   }
                                 >
                                   <V2Icon name="objectPanel" />
                                   详情
-                                </button>
+                                </Button>
                               </div>
                             )}
-                            <button
+                            <Button
                               type="button"
-                              className="v2-file-next av-button av-ghost"
+                              variant="ghost"
+                              className="v2-file-next"
                               aria-label={
                                 (folder ? "打开目录 " : "查看对象详情 ") + name
                               }
@@ -925,16 +981,22 @@ export default function BrowserWorkspace() {
                                   go(bucket, name);
                                   return;
                                 }
-                                setSelected([name]);
                                 showDetails(object, event.currentTarget);
                               }}
                             >
                               <V2Icon name="next" />
-                            </button>
+                            </Button>
                           </td>
                         </tr>
                       );
                     })}
+                  {loading && slow && (
+                    <tr className="v2-file-empty">
+                      <td colSpan={5}>
+                        <p role="status">正在读取对象…</p>
+                      </td>
+                    </tr>
+                  )}
                   {!loading && !visible.length && (
                     <tr className="v2-file-empty">
                       <td colSpan={5}>
@@ -948,19 +1010,13 @@ export default function BrowserWorkspace() {
                           }
                           action={
                             filter ? (
-                              <button
-                                className="av-button"
-                                onClick={() => setFilter("")}
-                              >
+                              <Button onClick={() => setFilter("")}>
                                 清除筛选
-                              </button>
+                              </Button>
                             ) : can("s3:PutObject") ? (
-                              <button
-                                className="av-button"
-                                onClick={() => open("upload")}
-                              >
+                              <Button onClick={() => open("upload")}>
                                 上传文件
-                              </button>
+                              </Button>
                             ) : undefined
                           }
                         >
@@ -989,7 +1045,8 @@ export default function BrowserWorkspace() {
                   )}
                   {selected.length > 0 && (
                     <WorkspacePopover
-                      className="av-button av-ghost v2-file-batch"
+                      className="v2-file-batch"
+                      label="批量操作"
                       trigger="批量操作"
                     >
                       {text(
@@ -999,8 +1056,10 @@ export default function BrowserWorkspace() {
                       )}
                       {text(
                         "删除",
-                        () => open("delete"),
-                        !can("s3:DeleteObject"),
+                        () => confirmDelete(selectedItems),
+                        loading ||
+                          selectedItems.length !== selected.length ||
+                          selected.some((key) => !can("s3:DeleteObject", key)),
                       )}
                     </WorkspacePopover>
                   )}
@@ -1008,54 +1067,52 @@ export default function BrowserWorkspace() {
                 <div className="v2-actions v2-file-pagination">
                   <label>
                     每页{" "}
-                    <select
-                      className="av-field"
-                      aria-label="每页显示数量"
-                      value={pageSize}
-                      onChange={(e) => {
-                        setPageSize(Number(e.target.value));
+                    <Select
+                      label="每页显示数量"
+                      value={String(pageSize)}
+                      options={[50, 100, 200, 500].map((n) => ({
+                        value: String(n),
+                        label: String(n),
+                      }))}
+                      onValueChange={(n) => {
+                        setPageSize(+n);
                         setPage(0);
                       }}
-                    >
-                      {[50, 100, 200, 500].map((n) => (
-                        <option key={n} value={n}>
-                          {n}
-                        </option>
-                      ))}
-                    </select>{" "}
+                    />{" "}
                     条
                   </label>
-                  <button
+                  <Button
                     type="button"
-                    className="av-button v2-file-page-button"
+                    aria-label="上一页"
+                    className="v2-file-page-button"
                     disabled={currentPage === 0}
                     onClick={() => setPage(currentPage - 1)}
                   >
-                    上一页
-                  </button>
+                    <ChevronLeft aria-hidden />
+                    <span>上一页</span>
+                  </Button>
                   <label>
-                    <select
-                      className="av-field"
-                      aria-label="跳转页码"
-                      value={currentPage}
-                      onChange={(e) => setPage(Number(e.target.value))}
-                    >
-                      {Array.from({ length: pageCount }, (_, i) => (
-                        <option key={i} value={i}>
-                          {i + 1}
-                        </option>
-                      ))}
-                    </select>{" "}
+                    <Select
+                      label="跳转页码"
+                      value={String(currentPage)}
+                      options={Array.from({ length: pageCount }, (_, i) => ({
+                        value: String(i),
+                        label: String(i + 1),
+                      }))}
+                      onValueChange={(n) => setPage(+n)}
+                    />{" "}
                     / {pageCount}
                   </label>
-                  <button
+                  <Button
                     type="button"
-                    className="av-button v2-file-page-button"
+                    aria-label="下一页"
+                    className="v2-file-page-button"
                     disabled={currentPage + 1 >= pageCount}
                     onClick={() => setPage(currentPage + 1)}
                   >
-                    下一页
-                  </button>
+                    <ChevronRight aria-hidden />
+                    <span>下一页</span>
+                  </Button>
                 </div>
               </div>
             </div>
@@ -1065,24 +1122,10 @@ export default function BrowserWorkspace() {
                   closing={detailsState === "closing"}
                   onClose={closeDetails}
                 >
-                  <header>
-                    <h2>对象详情</h2>
-                    <button
-                      type="button"
-                      className="v2-close"
-                      aria-label="关闭对象详情"
-                      onClick={closeDetails}
-                    >
-                      <V2Icon name="objectClose" />
-                    </button>
-                  </header>
-                  <h3 title={detail.name?.split("/").pop()}>
-                    {detail.name?.split("/").pop()}
-                  </h3>
+                  <h3>{detail.name?.split("/").pop()}</h3>
                   <div className="v2-actions v2-detail-primary-actions">
-                    <button
+                    <Button
                       ref={detailPreview}
-                      className="av-button"
                       onClick={(event) =>
                         choosePreview(
                           { ...detail, content_type: detailType },
@@ -1092,16 +1135,15 @@ export default function BrowserWorkspace() {
                       disabled={!canPreviewObject(detail)}
                     >
                       {isAudioObject(detail.name, detailType) ? "试听" : "预览"}
-                    </button>
-                    <button
-                      className="av-button"
+                    </Button>
+                    <Button
                       onClick={() => download()}
                       disabled={!can("s3:GetObject", detail.name)}
                     >
                       下载
-                    </button>
+                    </Button>
                     <WorkspacePopover
-                      className="av-button av-ghost v2-detail-more"
+                      className="v2-detail-more"
                       label="更多对象操作"
                       trigger={<V2Icon name="objectMore" />}
                     >
@@ -1122,10 +1164,7 @@ export default function BrowserWorkspace() {
                       )}
                       {text(
                         "删除",
-                        () => {
-                          setSelected([]);
-                          open("delete");
-                        },
+                        () => confirmDelete([detail]),
                         !can("s3:DeleteObject", detail.name),
                       )}
                     </WorkspacePopover>
@@ -1146,10 +1185,7 @@ export default function BrowserWorkspace() {
                       <dd>{detailType || "—"}</dd>
                     </dl>
                     <details key={detail.name}>
-                      <summary>
-                        对象属性
-                        <V2Icon name="objectNext" />
-                      </summary>
+                      <summary>对象属性</summary>
                       <dl>
                         <dt>标签</dt>
                         <dd>{Object.keys(detail.tags || {}).length || "无"}</dd>
@@ -1186,7 +1222,6 @@ export default function BrowserWorkspace() {
           <Modal
             title={
               {
-                bucket: "创建存储桶",
                 path: "新建路径",
                 rewind: "历史回溯",
                 share: "分享 " + detail?.name?.split("/").pop(),
@@ -1198,9 +1233,8 @@ export default function BrowserWorkspace() {
             }
             description={
               {
-                bucket: "为对象创建一个独立的存储空间。",
                 path: "当前位置 · " + bucket + " / " + prefix,
-                rewind: "查看指定时间可见的对象。",
+                rewind: "按本地时间查看当时可见的对象。",
                 share: "获得链接的人无需登录即可访问，到期后链接失效。",
                 tags:
                   (detail?.name || "") +
@@ -1208,60 +1242,54 @@ export default function BrowserWorkspace() {
                   (Object.keys(detail?.tags || {}).length
                     ? "编辑对象标签"
                     : "当前没有标签"),
-                delete:
-                  "将删除 " +
-                  (selected.length > 1
-                    ? selected.length + " 个所选对象"
-                    : (detail?.name || selected[0]) +
-                      "（" +
-                      bytes(detail?.size) +
-                      "）") +
-                  "。",
+                delete: bucket + " · 将删除 " + targets.length + " 项",
                 versions: (detail?.name || "") + " · 历史版本",
                 restore: "将所选历史版本恢复为当前对象。",
               }[dialog]
             }
-            busy={busy}
+            busy={busy && dialog !== "share"}
             onClose={close}
             footer={
               dialog === "versions" ? (
                 <>
-                  <button className="av-button" onClick={close}>
-                    取消
-                  </button>
-                  <button className="av-button av-primary" onClick={close}>
+                  <Button variant="primary" disabled={busy} onClick={close}>
                     关闭
-                  </button>
+                  </Button>
                 </>
               ) : (
                 <>
-                  <button className="av-button" onClick={close} disabled={busy}>
+                  <Button onClick={close} disabled={busy}>
                     取消
-                  </button>
-                  <button
+                  </Button>
+                  <Button
                     form="v2-object-form"
                     type="submit"
-                    className="av-button av-primary"
-                    disabled={busy || (dialog === "share" && !share)}
+                    variant={dialog === "delete" ? "secondary" : "primary"}
+                    data-tone={dialog === "delete" ? "danger" : undefined}
+                    disabled={
+                      busy ||
+                      (dialog === "share" && !share) ||
+                      (dialog === "delete" && !targets.length)
+                    }
                   >
                     {busy
                       ? "正在处理…"
                       : dialog === "share"
                         ? "复制链接"
-                        : dialog === "bucket"
-                          ? "创建存储桶"
-                          : dialog === "delete"
-                            ? "确认删除"
-                            : dialog === "rewind"
-                              ? "查看历史对象"
-                              : dialog === "restore"
-                                ? "恢复版本"
-                                : dialog === "path"
-                                  ? "创建路径"
-                                  : dialog === "tags"
-                                    ? "保存标签"
-                                    : "保存"}
-                  </button>
+                        : dialog === "delete"
+                          ? allVersions
+                            ? "永久删除所有版本"
+                            : "确认删除"
+                          : dialog === "rewind"
+                            ? "查看历史对象"
+                            : dialog === "restore"
+                              ? "恢复版本"
+                              : dialog === "path"
+                                ? "进入路径"
+                                : dialog === "tags"
+                                  ? "保存标签"
+                                  : "保存"}
+                  </Button>
                 </>
               )
             }
@@ -1271,59 +1299,29 @@ export default function BrowserWorkspace() {
                 {dialogError}
               </div>
             )}
-            <form
+            <Form
               id="v2-object-form"
               onSubmit={(e) => {
                 e.preventDefault();
                 submit();
               }}
             >
-              {dialog === "bucket" && (
-                <>
-                  <FieldLabel label="存储桶名称">
-                    <input
-                      className="av-field"
-                      autoFocus
-                      required
-                      minLength={3}
-                      maxLength={63}
-                      placeholder="输入存储桶名称"
-                      pattern="[a-z0-9][a-z0-9.-]*[a-z0-9]"
-                      value={value}
-                      onChange={(e) => setValue(e.target.value)}
-                    />
-                  </FieldLabel>
-                  <p className="v2-muted">
-                    名称不能包含空格，请使用符合服务端规则的名称。
-                  </p>
-                </>
-              )}
               {dialog === "path" && (
                 <>
                   <FieldLabel label="路径名称">
-                    <input
-                      className="av-field"
+                    <Input
                       required
                       value={value}
                       onChange={(e) => setValue(e.target.value)}
                     />
                   </FieldLabel>
-                  <p className="v2-muted">
-                    新路径创建后，返回当前存储桶继续上传。
-                  </p>
+                  <p className="v2-muted">进入路径后上传文件，路径才会保留。</p>
                 </>
               )}
               {dialog === "rewind" && (
                 <>
                   <FieldLabel label="回溯时间">
-                    <input
-                      className="av-field"
-                      type="datetime-local"
-                      required
-                      max={new Date().toISOString().slice(0, 16)}
-                      value={value}
-                      onChange={(e) => setValue(e.target.value)}
-                    />
+                    <LocalDateTime value={value} onValueChange={setValue} />
                   </FieldLabel>
                   <p className="v2-muted">
                     仅在存储桶与服务端支持历史版本时可用。
@@ -1333,46 +1331,45 @@ export default function BrowserWorkspace() {
               {dialog === "share" && (
                 <>
                   <FieldLabel label="有效期">
-                    <select
-                      className="v2-select"
-                      value={expires}
-                      disabled={busy}
-                      onChange={(e) => {
-                        setExpires(e.target.value);
+                    <Select
+                      value={maxExpiry ? expires : ""}
+                      disabled={busy || !maxExpiry}
+                      label="有效期"
+                      options={
+                        maxExpiry
+                          ? expiryChoices(maxExpiry).map((n) => ({
+                              value: String(n),
+                              label: expiryLabel(n),
+                            }))
+                          : []
+                      }
+                      placeholder={busy ? "正在读取时限…" : "时限不可用"}
+                      onValueChange={(v) => {
+                        setExpires(v);
                         setShare("");
                         setCopied(false);
-                        void generateShare(e.target.value);
+                        void generateShare(v, ++epoch.current);
                       }}
-                    >
-                      {Array.from(
-                        new Set([Math.min(3600, maxExpiry), 86400, 604800]),
-                      )
-                        .filter((v) => v <= maxExpiry)
-                        .map((v) => (
-                          <option key={v} value={v}>
-                            {v >= 86400
-                              ? v / 86400 + " 天"
-                              : Math.round(v / 60) + " 分钟"}
-                          </option>
-                        ))}
-                    </select>
+                    />
                   </FieldLabel>
                   <FieldLabel label="分享链接">
-                    <input
-                      className="av-field"
+                    <Input
                       readOnly
                       value={share}
                       placeholder="生成链接后显示"
                     />
                   </FieldLabel>
                   {!share && !busy && dialogError && (
-                    <button
+                    <Button
                       type="button"
-                      className="av-button"
-                      onClick={() => generateShare(expires)}
+                      onClick={() =>
+                        maxExpiry
+                          ? generateShare(expires, ++epoch.current)
+                          : open("share")
+                      }
                     >
                       重试生成链接
-                    </button>
+                    </Button>
                   )}
                   {copied && (
                     <p className="v2-notice" role="status">
@@ -1387,8 +1384,7 @@ export default function BrowserWorkspace() {
                     {tags.map(([k, v], i) => (
                       <div key={i}>
                         <FieldLabel label="标签键">
-                          <input
-                            className="av-field"
+                          <Input
                             required={!!v}
                             placeholder="输入标签键"
                             value={k}
@@ -1402,8 +1398,7 @@ export default function BrowserWorkspace() {
                           />
                         </FieldLabel>
                         <FieldLabel label="标签值">
-                          <input
-                            className="av-field"
+                          <Input
                             placeholder="输入标签值"
                             value={v}
                             onChange={(e) =>
@@ -1422,40 +1417,60 @@ export default function BrowserWorkspace() {
                       </div>
                     ))}
                   </div>
-                  <button
+                  <Button
                     type="button"
-                    className="av-button"
                     disabled={tags.length >= 10}
                     onClick={() => setTags((t) => [...t, ["", ""]])}
                   >
                     添加标签
-                  </button>
+                  </Button>
                 </>
               )}
               {dialog === "delete" && (
                 <>
+                  <ul className="v2-delete-targets">
+                    {targets.map((item) => (
+                      <li key={item.name}>
+                        <bdi>{item.name}</bdi> ·{" "}
+                        {item.name!.endsWith("/")
+                          ? "递归删除目录下全部对象"
+                          : bytes(item.size)}
+                        {!allVersions &&
+                          item.version_id &&
+                          " · 版本 " + item.version_id}
+                      </li>
+                    ))}
+                  </ul>
                   <label className="v2-check">
-                    <input
-                      type="checkbox"
+                    <Checkbox
+                      disabled={
+                        busy ||
+                        targets.some(
+                          (item) => !can("s3:DeleteObjectVersion", item.name),
+                        )
+                      }
                       checked={allVersions}
                       onChange={(e) => setAllVersions(e.target.checked)}
                     />
                     同时删除所有版本
                   </label>
-                  <p className="v2-muted">
-                    删除所有版本不可撤销；保留策略或法律保留可能阻止删除。
+                  <p className={allVersions ? "v2-alert" : "v2-muted"}>
+                    {allVersions
+                      ? "将永久删除以上对象的所有版本及删除标记，无法撤销。"
+                      : "未启用版本控制的对象或指定版本删除后无法恢复。"}
+                    保留策略或法律保留可能阻止删除。
                   </p>
                 </>
               )}
               {dialog === "versions" && (
                 <>
                   <div className="v2-table-wrap">
-                    <table className="v2-table">
+                    <table className="v2-table mina-versions">
                       <thead>
                         <tr>
-                          <th>名称 / 版本</th>
-                          <th>说明</th>
-                          <th>状态 / 大小</th>
+                          <th>版本</th>
+                          <th>修改时间</th>
+                          <th>大小</th>
                         </tr>
                       </thead>
                       <tbody>
@@ -1468,19 +1483,24 @@ export default function BrowserWorkspace() {
                           >
                             <td>
                               {v.is_latest ? (
-                                "当前版本"
+                                v.is_delete_marker ? (
+                                  "当前删除标记"
+                                ) : (
+                                  "当前版本"
+                                )
                               ) : (
-                                <button
-                                  className="v2-text-button"
+                                <Button
+                                  variant="ghost"
+                                  className="mina-inline"
                                   type="button"
                                   onClick={() => setChosenVersion(v)}
                                 >
                                   {v.is_delete_marker ? "删除标记" : "历史版本"}
-                                </button>
+                                </Button>
                               )}
                             </td>
                             <td>{shortDate(v.last_modified)}</td>
-                            <td>{bytes(v.size)}</td>
+                            <td>{v.is_delete_marker ? "—" : bytes(v.size)}</td>
                           </tr>
                         ))}
                       </tbody>
@@ -1490,9 +1510,8 @@ export default function BrowserWorkspace() {
                     <p className="v2-muted">未找到历史版本。</p>
                   )}
                   <div className="v2-actions">
-                    <button
+                    <Button
                       type="button"
-                      className="av-button"
                       disabled={
                         !chosenVersion ||
                         !!chosenVersion.is_delete_marker ||
@@ -1501,15 +1520,19 @@ export default function BrowserWorkspace() {
                       onClick={() => setDialog("restore")}
                     >
                       恢复此版本
-                    </button>
+                    </Button>
                     {chosenVersion && !chosenVersion.is_delete_marker && (
-                      <button
+                      <Button
                         type="button"
-                        className="v2-text-button"
+                        variant="ghost"
+                        className="mina-inline"
+                        disabled={
+                          !can("s3:GetObjectVersion", chosenVersion.name)
+                        }
                         onClick={() => download(chosenVersion)}
                       >
                         下载此版本
-                      </button>
+                      </Button>
                     )}
                   </div>
                   <p className="v2-muted">
@@ -1520,25 +1543,84 @@ export default function BrowserWorkspace() {
               {dialog === "restore" && (
                 <>
                   <FieldLabel label="对象">
-                    <input
-                      className="av-field"
-                      readOnly
-                      value={chosenVersion?.name || ""}
-                    />
+                    <Input readOnly value={chosenVersion?.name || ""} />
                   </FieldLabel>
                   <FieldLabel label="Version ID">
-                    <input
-                      className="av-field"
+                    <Input
                       readOnly
                       value={chosenVersion?.version_id || "null"}
                     />
                   </FieldLabel>
                 </>
               )}
-            </form>
+            </Form>
           </Modal>
         )
       )}
     </>
+  );
+}
+
+function ObjectName({
+  label,
+  folder,
+  audio,
+  canRead,
+  onEnter,
+  onPreview,
+  onDetails,
+  onDownload,
+}: {
+  label: string;
+  folder: boolean;
+  audio: boolean;
+  canRead: boolean;
+  onEnter: () => void;
+  onDownload: () => void;
+  onPreview: (element: HTMLButtonElement) => void;
+  onDetails: (element: HTMLButtonElement) => void;
+}) {
+  const ref = useRef<HTMLButtonElement>(null);
+  const trigger = (
+    <Button
+      ref={ref}
+      variant="ghost"
+      className="mina-inline v2-file-name"
+      aria-haspopup={folder ? undefined : "dialog"}
+      onClick={(e) => (folder ? onEnter() : onPreview(e.currentTarget))}
+    >
+      <V2Icon name={folder ? "folder" : audio ? "objectAudio" : "file"} />
+      <span className="v2-file-label">{label}</span>
+    </Button>
+  );
+  if (folder) return trigger;
+  return (
+    <ContextMenu
+      label={label + " 的操作"}
+      trigger={trigger}
+      items={[
+        {
+          id: "preview",
+          label: audio ? "试听" : "预览",
+          disabled: !canRead,
+          onSelect: () => {
+            if (ref.current) onPreview(ref.current);
+          },
+        },
+        {
+          id: "detail",
+          label: "详情",
+          onSelect: () => {
+            if (ref.current) onDetails(ref.current);
+          },
+        },
+        {
+          id: "download",
+          label: "下载",
+          disabled: !canRead,
+          onSelect: onDownload,
+        },
+      ]}
+    />
   );
 }

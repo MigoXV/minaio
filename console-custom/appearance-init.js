@@ -2,6 +2,7 @@
 (function () {
   var preference = 'system';
   try { preference = localStorage.getItem('minio-appearance') || 'system'; } catch (_) {}
+  if (/^system:(vallum|abyssus)$/.test(preference)) preference = 'system';
   var dark = preference === 'abyssus' || (preference !== 'vallum' && matchMedia('(prefers-color-scheme: dark)').matches);
   var root = document.documentElement;
   root.dataset.theme = dark ? 'abyssus' : 'vallum';

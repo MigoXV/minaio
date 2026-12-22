@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
+import { TextArea } from "custom/controls/Forms";
+import { Button, SearchInput, Checkbox, Select } from "@eacsu/mina-ui";
 import React, {
   lazy,
   Suspense,
@@ -112,9 +114,7 @@ function SourceView({
     <>
       <div className="v2-text-tools">
         <div className="v2-text-search">
-          <input
-            className="av-field"
-            type="search"
+          <SearchInput
             aria-label="搜索预览内容"
             placeholder="搜索预览内容"
             value={query}
@@ -129,20 +129,12 @@ function SourceView({
           />
           {query && (
             <>
-              <button
-                className="av-button"
-                disabled={!matches.length}
-                onClick={() => visitMatch(-1)}
-              >
+              <Button disabled={!matches.length} onClick={() => visitMatch(-1)}>
                 上一处
-              </button>
-              <button
-                className="av-button"
-                disabled={!matches.length}
-                onClick={() => visitMatch(1)}
-              >
+              </Button>
+              <Button disabled={!matches.length} onClick={() => visitMatch(1)}>
                 下一处
-              </button>
+              </Button>
               <span className="v2-text-muted" role="status">
                 {matches.length
                   ? match < 0
@@ -154,16 +146,13 @@ function SourceView({
           )}
         </div>
         <label className="v2-text-check">
-          <input
-            type="checkbox"
+          <Checkbox
             checked={wrap}
             onChange={(event) => setWrap(event.target.checked)}
           />
           自动换行
         </label>
-        <button className="av-button" onClick={() => void copyPreview()}>
-          复制预览内容
-        </button>
+        <Button onClick={() => void copyPreview()}>复制预览内容</Button>
         {copy === "done" && (
           <span className="v2-text-muted" role="status">
             已复制
@@ -173,12 +162,7 @@ function SourceView({
       {copy === "manual" && (
         <label className="v2-text-copy">
           <span>请复制已选中的预览内容</span>
-          <textarea
-            ref={copyField}
-            className="av-field"
-            readOnly
-            value={text}
-          />
+          <TextArea ref={copyField} readOnly value={text} />
         </label>
       )}
       <div
@@ -225,25 +209,20 @@ function SourceView({
       </div>
       {pages > 1 && (
         <div className="v2-text-pager">
-          <button
-            className="av-button"
-            disabled={page === 0}
-            onClick={() => visitPage(page - 1)}
-          >
+          <Button disabled={page === 0} onClick={() => visitPage(page - 1)}>
             上一页
-          </button>
+          </Button>
           <span>
             第 {page * LINES_PER_PAGE + 1}–
             {Math.min((page + 1) * LINES_PER_PAGE, lines.length)} 行 / 共{" "}
             {lines.length} 行
           </span>
-          <button
-            className="av-button"
+          <Button
             disabled={page + 1 === pages}
             onClick={() => visitPage(page + 1)}
           >
             下一页
-          </button>
+          </Button>
         </div>
       )}
     </>
@@ -255,9 +234,9 @@ export function UnsupportedPreview({ download }: { download: () => void }) {
     <div className="v2-unsupported">
       <h2>此文件暂不支持在线预览</h2>
       <p>下载文件后，使用本地应用打开。</p>
-      <button className="av-button av-primary" onClick={download}>
+      <Button variant="primary" onClick={download}>
         下载文件
-      </button>
+      </Button>
     </div>
   );
 }
@@ -310,15 +289,14 @@ export default function TextPreview({
         title="无法预览此文件"
         error
         action={
-          <button
-            className="av-button"
+          <Button
             onClick={() => {
               setError("");
               setAttempt(attempt + 1);
             }}
           >
             重试
-          </button>
+          </Button>
         }
       >
         {error}
@@ -347,36 +325,34 @@ export default function TextPreview({
           decoded.text &&
           (isTable || canRenderMarkdown) && (
             <div className="v2-text-views" role="group" aria-label="预览视图">
-              <button
-                className="av-button av-ghost"
+              <Button
+                variant="ghost"
                 aria-pressed={showFormatted}
                 onClick={() => setView("formatted")}
               >
                 {isTable ? "表格" : "渲染"}
-              </button>
-              <button
-                className="av-button av-ghost"
+              </Button>
+              <Button
+                variant="ghost"
                 aria-pressed={!showFormatted}
                 onClick={() => setView("raw")}
               >
                 {isTable ? "原文" : "源码"}
-              </button>
+              </Button>
             </div>
           )}
         <label className="v2-text-encoding">
           <span>编码</span>
-          <select
-            className="av-field"
-            aria-label="文本编码"
+          <Select
+            label="文本编码"
             value={encoding}
-            onChange={(event) =>
-              setEncoding(event.target.value as TextEncoding)
-            }
-          >
-            <option value="auto">自动</option>
-            <option value="utf-8">UTF-8</option>
-            <option value="gb18030">GB18030</option>
-          </select>
+            options={[
+              { value: "auto", label: "自动" },
+              { value: "utf-8", label: "UTF-8" },
+              { value: "gb18030", label: "GB18030" },
+            ]}
+            onValueChange={(v) => setEncoding(v as TextEncoding)}
+          />
         </label>
       </div>
       {sample.truncated && (

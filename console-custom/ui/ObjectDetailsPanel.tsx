@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-import React, { useLayoutEffect, useRef } from "react";
+import React from "react";
+import { Drawer, IconButton, Tooltip } from "@eacsu/mina-ui";
+import { X } from "lucide-react";
+import { useCompact } from "./V2";
 
 export default function ObjectDetailsPanel({
   children,
@@ -10,49 +13,39 @@ export default function ObjectDetailsPanel({
   closing: boolean;
   onClose: () => void;
 }) {
-  const ref = useRef<HTMLDialogElement>(null);
-  useLayoutEffect(() => {
-    const panel = ref.current;
-    if (!panel) return;
-    const narrow = window.matchMedia("(max-width: 700px)");
-    const fit = () => {
-      panel.close();
-      if (narrow.matches) {
-        panel.removeAttribute("role");
-        panel.showModal();
-      } else {
-        panel.setAttribute("role", "complementary");
-        panel.open = true;
-      }
-    };
-    fit();
-    narrow.addEventListener("change", fit);
-    return () => {
-      narrow.removeEventListener("change", fit);
-      panel.close();
-    };
-  }, []);
-  useLayoutEffect(() => {
-    if (ref.current) ref.current.inert = closing;
-  }, [closing]);
+  const compact = useCompact();
+  if (compact)
+    return (
+      <Drawer
+        open={!closing}
+        side="bottom"
+        title="对象详情"
+        closeLabel="关闭对象详情"
+        onOpenChange={(v) => {
+          if (!v) onClose();
+        }}
+      >
+        <div className="mina-detail">{children}</div>
+      </Drawer>
+    );
   return (
-    <dialog
-      ref={ref}
-      className="v2-object-details"
+    <aside
+      className="v2-object-details mina-detail"
       aria-label="对象详情"
-      aria-hidden={closing || undefined}
-      onCancel={(event) => {
-        event.preventDefault();
-        onClose();
-      }}
-      onClick={(event) => {
-        if (event.target !== ref.current || !ref.current?.matches(":modal"))
-          return;
-        const rect = ref.current.getBoundingClientRect();
-        if (event.clientY < rect.top) onClose();
-      }}
+      inert={closing}
     >
+      <header>
+        <h2>对象详情</h2>
+        <Tooltip
+          content="关闭对象详情"
+          trigger={
+            <IconButton label="关闭对象详情" onClick={onClose}>
+              <X />
+            </IconButton>
+          }
+        />
+      </header>
       {children}
-    </dialog>
+    </aside>
   );
 }

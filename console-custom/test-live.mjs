@@ -103,8 +103,17 @@ try {
   await page.goto(consoleURL, { waitUntil: "networkidle" });
   await page.locator("#accessKey").fill(env.MINIO_ROOT_USER);
   await page.locator("#secretKey").fill(env.MINIO_ROOT_PASSWORD);
+  await page.evaluate(() => {
+    window.loginToasts = [];
+    new MutationObserver(() => {
+      for (const toast of document.querySelectorAll(".mi-toast"))
+        window.loginToasts.push(toast.textContent);
+    }).observe(document.body, { childList: true, subtree: true });
+  });
   await page.locator("#do-login").click();
   await page.waitForURL("**/browser*");
+  await page.waitForLoadState("networkidle");
+  assert.deepEqual(await page.evaluate(() => window.loginToasts), []);
   if (await page.locator("#acknowledge-confirm").isVisible())
     await page.locator("#acknowledge-confirm").click();
   await page.goto(`${consoleURL}/browser/${bucket}`, {
@@ -113,51 +122,28 @@ try {
   await page
     .getByRole("button", { name: "release-check.wav", exact: true })
     .click();
-  await page
-    .locator(".v2-object-details")
-    .getByRole("button", { name: "试听", exact: true })
-    .click();
-  await expect(
-    page.getByRole("button", { name: "展开频谱图", exact: true }),
-  ).toBeVisible({ timeout: 20000 });
+  await expect(page.locator(".ma-workbench canvas.ma-spec")).toBeVisible({
+    timeout: 20000,
+  });
   assert.equal(await page.locator("audio").evaluate((e) => e.paused), true);
   await page.getByRole("button", { name: "播放", exact: true }).click();
   await page.waitForTimeout(100);
   assert.equal(await page.locator("audio").evaluate((e) => e.paused), false);
   await page.getByRole("button", { name: "暂停", exact: true }).click();
-  await page.getByLabel("播放速度", { exact: true }).selectOption("1.5");
-  await page.getByRole("button", { name: "展开频谱图", exact: true }).click();
-  await expect(
-    page.getByTestId("audio-spectrogram-canvas").locator("canvas"),
-  ).toHaveCount(1, { timeout: 20000 });
-  await expect(page.getByText("正在计算频谱")).toHaveCount(0, {
-    timeout: 20000,
-  });
-  assert.equal(
-    await page.locator("audio").evaluate((e) => e.playbackRate),
-    1.5,
-  );
-  const preview = page.getByTestId("audio-preview");
-  await page.getByRole("button", { name: /^外观 ·/ }).click();
-  await page.getByRole("button", { name: /^深色 · 苍渊/ }).click();
+  const preview = page.locator(".ma-analysis");
+  await expect(preview.locator("aside")).toBeVisible();
+  await page.emulateMedia({ colorScheme: "dark" });
   await expect(page.locator("html")).toHaveAttribute("data-theme", "abyssus");
-  await page.keyboard.press("Escape");
   await expect(preview).toBeVisible();
-  assert.equal(
-    await page.locator("audio").evaluate((e) => e.playbackRate),
-    1.5,
-  );
   const shots = path.join(repo, ".local/figma-v2/live");
   fs.mkdirSync(shots, { recursive: true });
   await page.screenshot({ path: path.join(shots, "analysis-dark.png") });
-  await page
-    .getByRole("button", { name: "返回 " + bucket, exact: true })
-    .click();
+  await page.getByRole("button", { name: "关闭", exact: true }).click();
   await expect(preview).toHaveCount(0);
   await page.screenshot({ path: path.join(shots, "objects-dark.png") });
   assert.deepEqual(errors, []);
   console.log(
-    "PASS live HTTPS console: login, object details, playback, lazy spectrogram, theme and cleanup",
+    "PASS console login, direct preview, playback, Mina Audio spectrogram, theme and cleanup",
   );
 } finally {
   await browser?.close();

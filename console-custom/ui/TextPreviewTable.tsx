@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
+import { Button, Checkbox } from "@eacsu/mina-ui";
 import React, { useMemo, useState } from "react";
 import { parse } from "csv-parse/browser/esm/sync";
 import { State } from "./V2";
@@ -60,11 +61,7 @@ export default function TextPreviewTable({
       <State
         title={parsed ? "预览范围内没有完整记录" : "表格格式无法解析"}
         error={!parsed}
-        action={
-          <button className="av-button" onClick={showRaw}>
-            查看原文
-          </button>
-        }
+        action={<Button onClick={showRaw}>查看原文</Button>}
       >
         {parsed ? "可查看已读取的文本。" : "可在原文中检查字段和引号。"}
       </State>
@@ -84,8 +81,7 @@ export default function TextPreviewTable({
     <>
       <div className="v2-text-table-tools">
         <label className="v2-text-check">
-          <input
-            type="checkbox"
+          <Checkbox
             checked={header}
             onChange={(event) => {
               setHeader(event.target.checked);
@@ -130,23 +126,18 @@ export default function TextPreviewTable({
       </div>
       {pages > 1 && (
         <div className="v2-text-pager">
-          <button
-            className="av-button"
-            disabled={page === 0}
-            onClick={() => setPage(page - 1)}
-          >
+          <Button disabled={page === 0} onClick={() => setPage(page - 1)}>
             上一页
-          </button>
+          </Button>
           <span>
             {page + 1} / {pages} 页
           </span>
-          <button
-            className="av-button"
+          <Button
             disabled={page + 1 === pages}
             onClick={() => setPage(page + 1)}
           >
             下一页
-          </button>
+          </Button>
         </div>
       )}
     </>

@@ -9,7 +9,7 @@ import { resetForm } from "./loginSlice";
 import { loginStrategyType } from "./login.types";
 import LoginCurves from "./LoginCurves";
 import StrategyForm from "./StrategyForm";
-import AppearanceMenu from "custom/Appearance";
+import { Button, Card, Loading, ThemeToggle } from "@eacsu/mina-ui";
 import ProjectBrand from "custom/ProjectBrand";
 import "custom/login.css";
 
@@ -40,29 +40,30 @@ export default function Login() {
       <LoginCurves />
       <header className="av-login-header">
         <ProjectBrand />
-        <AppearanceMenu compact />
+        <ThemeToggle />
       </header>
       <div className="av-login-center">
-        {loginStrategy.loginStrategy === loginStrategyType.form ? (
-          <StrategyForm redirectRules={loginStrategy.redirectRules || []} />
-        ) : (
-          <section className="av-login-service" aria-live="polite">
-            <h1>登录控制台</h1>
-            {loadingFetchConfiguration ? (
-              <p role="status">正在连接服务…</p>
-            ) : (
-              <>
-                <p role="alert">暂时无法连接服务，请稍后重试。</p>
-                <button
-                  className="av-button"
-                  onClick={() => dispatch(getFetchConfigurationAsync())}
-                >
-                  重试
-                </button>
-              </>
-            )}
-          </section>
-        )}
+        <Card outlined className="mina-login-card">
+          {loginStrategy.loginStrategy === loginStrategyType.form ? (
+            <StrategyForm redirectRules={loginStrategy.redirectRules || []} />
+          ) : (
+            <div className="av-login-service" aria-live="polite">
+              <h1>登录控制台</h1>
+              {loadingFetchConfiguration ? (
+                <Loading label="正在连接服务…" />
+              ) : (
+                <>
+                  <p role="alert">暂时无法连接服务，请稍后重试。</p>
+                  <Button
+                    onClick={() => dispatch(getFetchConfigurationAsync())}
+                  >
+                    重试
+                  </Button>
+                </>
+              )}
+            </div>
+          )}
+        </Card>
       </div>
       <footer className="av-login-help">
         <a
