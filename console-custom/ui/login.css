@@ -1,0 +1,155 @@
+.av-login {
+  position: relative;
+  isolation: isolate;
+  min-height: 100dvh;
+  padding: 24px clamp(16px, 3vw, 48px);
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  background: var(--mi-bg-primary);
+  color: var(--mi-text-primary);
+}
+.av-login-curves {
+  display: none;
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  z-index: -1;
+  overflow: hidden;
+  pointer-events: none;
+}
+.av-login-curve {
+  stroke: var(--mi-input-border);
+  stroke-opacity: var(--curve-opacity, 1);
+  vector-effect: non-scaling-stroke;
+  transform-box: fill-box;
+  transform-origin: center;
+}
+.av-login-curve--upper {
+  --curve-opacity: 0.64;
+  --curve-spread: translate(-12px, -8px) scale(1.035, 1.009);
+}
+.av-login-curve--main {
+  --curve-spread: translate(-10px, -6px) scale(1.04, 1.013);
+}
+.av-login-curve--lower {
+  --curve-opacity: 0.78;
+  --curve-spread: translate(-7px, -4px) scale(1.028, 1.008);
+}
+[data-theme="abyssus"] .av-login-curve {
+  --curve-opacity: 1;
+}
+[data-theme="abyssus"] .av-login-curve--upper {
+  stroke: #1b2a38;
+}
+[data-theme="abyssus"] .av-login-curve--main {
+  stroke: #293c4d;
+}
+[data-theme="abyssus"] .av-login-curve--lower {
+  stroke: #1f3040;
+}
+@media (min-width: 601px) {
+  .av-login-curves {
+    display: block;
+  }
+}
+@media (min-width: 601px) and (prefers-reduced-motion: no-preference) {
+  .av-login-curve {
+    animation: av-login-curve-spread 16s ease-in-out infinite;
+  }
+}
+@keyframes av-login-curve-spread {
+  0%,
+  100% {
+    transform: none;
+  }
+  50% {
+    transform: var(--curve-spread);
+  }
+}
+.av-login-header {
+  height: 44px;
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+.av-login-center {
+  flex: 1;
+  display: grid;
+  place-items: center;
+}
+.av-login .mina-login-card {
+  width: min(100%, 414px);
+  min-width: 0;
+  padding: clamp(20px, 5vw, 32px);
+}
+.av-login-form,
+.av-login-service,
+.av-login-credentials {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 20px;
+}
+.av-login-credentials {
+  gap: 16px;
+}
+.av-login h1 {
+  font-size: 24px;
+  line-height: 32px;
+  margin: 0 0 6px;
+}
+.av-login p {
+  margin: 0;
+}
+.av-login-title p,
+.av-login-feedback,
+.av-login-help {
+  color: var(--mi-text-secondary);
+}
+.mina-password {
+  position: relative;
+}
+.mina-password input {
+  width: 100%;
+  padding-inline-end: 44px;
+}
+.mina-password button {
+  position: absolute;
+  right: 0;
+  top: 0;
+}
+.av-login-feedback {
+  min-height: 40px;
+  font-size: 13px;
+  line-height: 20px;
+}
+.av-login-feedback[data-state="error"] p {
+  padding-inline-start: 10px;
+  border-inline-start: 2px solid var(--mi-av-danger);
+  color: var(--mi-text-primary);
+}
+.av-login-help {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 0 clamp(12px, 3vw, 32px);
+  font-size: 13px;
+}
+.av-login-help a {
+  padding-block: 10px;
+  text-decoration: none;
+}
+.av-login-help a:hover {
+  text-decoration: underline;
+}
+@media (max-width: 600px), (max-height: 660px) {
+  .av-login {
+    padding-block: 10px;
+    gap: 12px;
+  }
+  .av-login-form {
+    gap: 16px;
+  }
+}

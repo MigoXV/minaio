@@ -24,9 +24,9 @@ import (
 	"runtime"
 	"sync"
 
-	"github.com/minio/minio/internal/bpool"
-	"github.com/minio/minio/internal/s3select/jstream"
-	"github.com/minio/minio/internal/s3select/sql"
+	"github.com/MigoXV/minaio/internal/bpool"
+	"github.com/MigoXV/minaio/internal/s3select/jstream"
+	"github.com/MigoXV/minaio/internal/s3select/sql"
 )
 
 // PReader - JSON record reader for S3Select.

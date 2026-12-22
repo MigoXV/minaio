@@ -1,0 +1,58 @@
+/* Shared geometry for the five Figma business views. */
+[data-theme="vallum"] {
+  --button-primary-bg: var(--av-ink-bone);
+  --button-primary-text: var(--av-pale-stone);
+  --surface-raised: var(--surface);
+}
+[data-theme="abyssus"] {
+  --button-primary-bg: var(--accent);
+  --button-primary-text: var(--on-accent);
+}
+body {
+  margin: 0;
+  background: var(--bg-primary);
+  color: var(--text-primary);
+}
+* {
+  box-sizing: border-box;
+}
+.av-flex {
+  flex: 1;
+  min-width: 0;
+}
+@font-face {
+  font-family: Inter;
+  src: url("~mds/src/components/assets/fonts/Inter/Inter-Regular.woff2")
+    format("woff2");
+  font-weight: 400;
+  font-style: normal;
+  font-display: swap;
+}
+@font-face {
+  font-family: Inter;
+  src: url("~mds/src/components/assets/fonts/Inter/Inter-Bold.woff2")
+    format("woff2");
+  font-weight: 700;
+  font-style: normal;
+  font-display: swap;
+}
+@font-face {
+  font-family: Inter;
+  src: url("~mds/src/components/assets/fonts/Inter/Inter-Medium.woff2")
+    format("woff2");
+  font-weight: 500;
+  font-style: normal;
+  font-display: swap;
+}
+@font-face {
+  font-family: Inter;
+  src: url("~mds/src/components/assets/fonts/Inter/Inter-SemiBold.woff2")
+    format("woff2");
+  font-weight: 600;
+  font-style: normal;
+  font-display: swap;
+}
+[data-theme] body {
+  background: var(--bg-primary);
+  color: var(--text-primary);
+}

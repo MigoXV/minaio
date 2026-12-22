@@ -1,0 +1,280 @@
+.v2-management-overview {
+  --overview-gap: 16px;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+.v2-management-overview
+  :is(dt, .v2-muted, .v2-drive-heading > span, .v2-drive-node summary span),
+.v2-overview-metrics .mi-card-header {
+  color: var(--mi-text-secondary);
+  font-size: 13px;
+  line-height: 20px;
+}
+.v2-management-overview button[aria-disabled="true"] {
+  cursor: progress;
+  color: var(--mi-text-secondary);
+}
+.v2-overview-metrics .mi-card-header {
+  align-items: center;
+}
+.v2-overview-metrics svg {
+  width: 16px;
+  height: 16px;
+}
+.v2-overview-detail {
+  display: grid;
+  gap: var(--overview-gap);
+  grid-template-columns: minmax(0, 2fr) minmax(300px, 1fr);
+  align-items: start;
+  margin-top: var(--overview-gap);
+}
+.v2-overview-detail:has(.v2-drives):not(:has(.v2-drive-node)) {
+  align-items: stretch;
+}
+.v2-overview-detail h2 {
+  font:
+    500 16px/24px Inter,
+    "Noto Sans SC",
+    sans-serif;
+}
+.v2-overview-metrics strong,
+.v2-drive-heading strong {
+  font-size: 26px;
+  line-height: 34px;
+  font-weight: 600;
+  letter-spacing: -0.02em;
+}
+.v2-overview-metrics a {
+  display: inline-flex;
+  align-items: center;
+  justify-self: start;
+  gap: 2px;
+  font-size: 13px;
+  line-height: 20px;
+  text-decoration: none;
+  color: var(--accent-strong);
+}
+.v2-overview-metrics a:hover {
+  text-decoration: underline;
+}
+.v2-node-state {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.v2-node-state::before {
+  width: 7px;
+  height: 7px;
+  background: var(--text-secondary);
+  content: "";
+  border-radius: 50%;
+  flex: none;
+}
+.v2-node-state[data-state="online"]::before {
+  background: var(--av-success);
+}
+.v2-node-state:is([data-state="warning"], [data-state="initializing"])::before {
+  background: var(--av-warning);
+}
+.v2-node-state:is([data-state="offline"], [data-state="abnormal"])::before {
+  background: var(--av-danger);
+}
+.v2-overview-metrics .v2-node-state {
+  gap: 10px;
+}
+.v2-overview-metrics .v2-node-state::before {
+  width: 10px;
+  height: 10px;
+}
+.v2-overview-notice {
+  display: flex;
+  align-items: baseline;
+  gap: 8px 16px;
+  padding: 12px 16px;
+  border: 0;
+  border-radius: 0;
+  border-inline-start: 3px solid var(--av-warning);
+  background: color-mix(in srgb, var(--av-warning) 9%, var(--surface));
+  margin-bottom: var(--overview-gap);
+}
+.v2-overview-notice strong {
+  flex: none;
+  font-weight: 500;
+}
+.v2-overview-notice button {
+  margin-inline-start: auto;
+}
+.v2-overview-notice p + p {
+  margin-top: 4px;
+}
+.v2-overview-notice summary,
+.v2-drive-node summary {
+  cursor: pointer;
+}
+.v2-overview-storage > h2 + p {
+  margin-top: 4px;
+}
+.v2-instance dl {
+  margin-top: 12px;
+}
+.v2-instance dl > div {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 12px;
+  padding: 11px 0;
+}
+.v2-instance dl > div + div {
+  border-top: 1px solid var(--border);
+}
+.v2-instance dt {
+  flex: none;
+}
+.v2-instance dd {
+  text-align: right;
+}
+.v2-drives {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+.v2-overview-storage .v2-drives > li::marker {
+  content: "";
+}
+.v2-overview-storage .v2-drives > li::before {
+  display: none;
+  content: none;
+}
+.v2-drive {
+  padding-top: 24px;
+  --track: var(--accent-strong);
+}
+.v2-drive[data-level="warning"] {
+  --track: var(--av-warning);
+}
+.v2-drive[data-level="critical"] {
+  --track: var(--av-danger);
+}
+.v2-drive-heading,
+.v2-drive-path {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.v2-drive-heading {
+  flex-wrap: wrap;
+}
+.v2-drive-heading .v2-node-state {
+  margin-inline-start: auto;
+}
+.v2-drive-heading b {
+  font-size: 13px;
+  font-weight: 500;
+}
+.v2-drive[data-level="critical"] b {
+  color: var(--danger-action);
+}
+.v2-drive-track {
+  margin: 12px 0 18px;
+  height: 10px;
+  overflow: hidden;
+  background: var(--accent-muted);
+  border-radius: 3px;
+}
+.v2-drive-track > div {
+  height: 100%;
+  background: var(--track);
+}
+.v2-drive-capacity {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+}
+.v2-drive-capacity dd {
+  font-size: 18px;
+  line-height: 26px;
+  font-weight: 500;
+  margin-top: 3px;
+}
+.v2-drive-path {
+  border-top: 1px solid var(--border);
+  padding-top: 10px;
+  margin-top: 18px;
+  justify-content: space-between;
+  font-size: 13px;
+}
+.v2-drive-path > span {
+  user-select: all;
+}
+.v2-drive-path button {
+  flex: none;
+  color: var(--accent-strong);
+}
+.v2-drive-node {
+  border-top: 1px solid var(--border);
+  margin-top: 14px;
+}
+.v2-drive-node summary {
+  padding: 14px 0 0;
+}
+.v2-drive-node summary strong {
+  font-weight: 500;
+}
+.v2-drive-node summary span {
+  margin-inline-start: 14px;
+  white-space: nowrap;
+}
+.v2-drive-node > p {
+  margin-top: 6px;
+}
+.v2-drive-empty {
+  padding: 24px 0 12px;
+}
+@media (max-width: 900px) {
+  .v2-overview-detail {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+@media (max-width: 700px) {
+  .v2-management-overview {
+    --overview-gap: 12px;
+  }
+  .v2-overview-metrics .mi-card {
+    display: grid;
+    grid-template-columns: 100px minmax(0, 1fr);
+    align-items: center;
+    gap: 2px 8px;
+    padding-block: 12px;
+  }
+  .v2-overview-metrics .mi-card-header {
+    grid-row: span 2;
+  }
+  .v2-overview-metrics strong,
+  .v2-drive-heading strong {
+    font-size: 20px;
+    line-height: 28px;
+  }
+  .v2-overview-notice {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 4px;
+  }
+  .v2-drive-capacity dd {
+    font-size: 14px;
+    line-height: 22px;
+  }
+  .v2-drive-node summary span {
+    display: inline-flex;
+    margin: 4px 10px 0 0;
+  }
+  .v2-drive-node summary strong {
+    margin-right: 10px;
+  }
+  .v2-drive {
+    padding-top: 14px;
+  }
+}
+.v2-capacity-comparison {
+  margin-top: 16px;
+  min-width: 0;
+}

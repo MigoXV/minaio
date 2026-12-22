@@ -26,8 +26,8 @@ import (
 	"reflect"
 	"testing"
 
+	"github.com/MigoXV/minaio/internal/s3select/jstream"
 	"github.com/alecthomas/participle"
-	"github.com/minio/minio/internal/s3select/jstream"
 )
 
 func getJSONStructs(b []byte) ([]any, error) {

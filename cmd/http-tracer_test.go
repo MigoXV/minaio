@@ -22,7 +22,7 @@ import (
 	"testing"
 	"time"
 
-	xhttp "github.com/minio/minio/internal/http"
+	xhttp "github.com/MigoXV/minaio/internal/http"
 )
 
 // Test redactLDAPPwd()

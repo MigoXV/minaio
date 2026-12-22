@@ -1,0 +1,35 @@
+/* The workspace keeps its own scroll position while overlays are open. */
+.v2-console {
+  display: flex;
+  flex-direction: column;
+  height: 100dvh;
+  color: var(--text-primary);
+  background: var(--bg-primary);
+}
+.v2-workspace {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
+}
+.v2-workspace-content,
+.v2-workspace-appearance {
+  position: absolute;
+  inset: 0;
+  overflow: auto;
+}
+.v2-workspace-content {
+  isolation: isolate;
+}
+.v2-workspace-appearance {
+  background: var(--bg-primary);
+}
+
+.v2-console > .mi-topbar {
+  flex: none;
+}
+@media (max-width: 600px) {
+  .v2-console .mina-more {
+    display: none;
+  }
+}

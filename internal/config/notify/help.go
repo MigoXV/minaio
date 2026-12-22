@@ -18,8 +18,8 @@
 package notify
 
 import (
-	"github.com/minio/minio/internal/config"
-	"github.com/minio/minio/internal/event/target"
+	"github.com/MigoXV/minaio/internal/config"
+	"github.com/MigoXV/minaio/internal/event/target"
 )
 
 const (

@@ -34,9 +34,9 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/MigoXV/minaio/internal/logger"
+	types "github.com/MigoXV/minaio/internal/logger/target/loggertypes"
 	"github.com/minio/madmin-go/v3/logger/log"
-	"github.com/minio/minio/internal/logger"
-	types "github.com/minio/minio/internal/logger/target/loggertypes"
 )
 
 const (

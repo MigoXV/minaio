@@ -1,0 +1,114 @@
+.mina-page {
+  width: 100%;
+  max-width: 1552px;
+  padding: clamp(20px, 2.5vw, 36px) clamp(16px, 3vw, 48px) 40px;
+  margin-inline: auto;
+  color: var(--mi-text-primary);
+}
+:where(.mina-page, .mina-consent) :is(h1, h2, h3, p, dl, dd) {
+  margin: 0;
+}
+.mina-page h1 {
+  font-size: 24px;
+  line-height: 32px;
+  font-weight: 500;
+  letter-spacing: -0.02em;
+}
+.mina-heading {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 6px 16px;
+  margin-bottom: 20px;
+}
+.mina-heading h1 {
+  min-height: 40px;
+  display: flex;
+  align-items: center;
+}
+.mina-actions {
+  display: flex;
+  gap: 8px;
+}
+.mina-heading .mina-muted {
+  grid-column: 1/-1;
+}
+.mina-muted {
+  font-size: 13px;
+  line-height: 20px;
+  color: var(--mi-text-secondary);
+}
+.mina-directory .mi-toolbar {
+  margin-bottom: 20px;
+}
+.mina-directory .mi-search {
+  max-width: 360px;
+  flex: 1;
+  min-width: 120px;
+}
+.mina-directory .mina-muted {
+  margin-left: auto;
+}
+.mina-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 12px;
+  text-align: center;
+  padding: 10vh 0;
+  color: var(--mi-text-secondary);
+}
+.mina-empty h2 {
+  font-size: 18px;
+  line-height: 26px;
+  font-weight: 500;
+  color: var(--mi-text-primary);
+}
+.mina-appearance .mi-card-grid {
+  margin-block: 24px;
+}
+.mina-choice .mi-card-header {
+  align-items: center;
+}
+.mina-choice svg {
+  width: 18px;
+  height: 18px;
+}
+.mina-choice:has([aria-pressed="true"]) {
+  box-shadow: inset 0 0 0 1px var(--mi-accent-strong);
+}
+.mina-consent {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 12px;
+  overflow-wrap: anywhere;
+}
+.mina-consent a {
+  color: var(--mi-accent-strong);
+}
+@media (max-width: 600px) {
+  .mina-page h1 {
+    font-size: 20px;
+    line-height: 28px;
+  }
+  .mina-heading {
+    gap: 8px;
+    margin-bottom: 14px;
+  }
+  .mina-actions button svg {
+    display: none;
+  }
+  .mina-directory .mi-toolbar {
+    margin-bottom: 14px;
+  }
+}
+
+.mina-route-loading {
+  min-height: 100dvh;
+  display: grid;
+  place-items: center;
+}
+.v2-workspace-content .mina-route-loading {
+  min-height: 100%;
+}

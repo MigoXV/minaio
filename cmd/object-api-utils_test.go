@@ -32,10 +32,10 @@ import (
 	"strconv"
 	"testing"
 
+	"github.com/MigoXV/minaio/internal/auth"
+	"github.com/MigoXV/minaio/internal/config/compress"
+	"github.com/MigoXV/minaio/internal/crypto"
 	"github.com/klauspost/compress/s2"
-	"github.com/minio/minio/internal/auth"
-	"github.com/minio/minio/internal/config/compress"
-	"github.com/minio/minio/internal/crypto"
 	"github.com/minio/pkg/v3/trie"
 )
 
