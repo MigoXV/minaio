@@ -1,6 +1,6 @@
 # MinaIO 内网部署
 
-本目录保存开发构建、容器镜像定义、HTTPS 网关源码和验证工具。生产 MinIO 由固定镜像运行；生产数据、凭据、配置、镜像归档及网关运行文件均位于仓库外的 `~/.local/share/minio-prod/`。本仓库不再是生产服务的运行目录。镜像切换与回退约定见 [`container/README.md`](container/README.md)。路由器管理能力独立位于 [`../huawei-router/SKILL.md`](../huawei-router/SKILL.md)，不包含应用部署逻辑。
+本目录保存开发构建、容器镜像定义、HTTPS 网关源码和验证工具。生产 MinIO 由固定镜像运行；生产数据、凭据、配置、镜像归档及网关运行文件均位于仓库外的 `~/.local/share/minio-prod/`。本仓库不再是生产服务的运行目录。镜像切换与回退约定见 [`container/README.md`](container/README.md)。路由器管理工具由本机独立维护。
 
 控制台包含音频波形播放器及按需展开的频谱图，实现与前端构建说明见 [`console-custom`](../../console-custom/README.md)。
 
@@ -42,14 +42,7 @@ journalctl --user -u minio-lan-gateway.service -n 50
 
 ## 路由器规则与验证
 
-本目录的 `router.example.json` 表达应用所需的两条映射；通用路由器 Skill 接收这份外部配置，业务配置不进入 Skill。查看计划和按需应用：
-
-```bash
-node ops/huawei-router/scripts/router.mjs plan --config ops/minio-lan/.local/router.json
-node ops/huawei-router/scripts/router.mjs apply --config ops/minio-lan/.local/router.json
-```
-
-应用会保留已有规则，并在私密目录记录快照和创建资源清单。同样配置重复执行时复用现有规则。路由器 WAN 地址当前为静态配置；如果上级网络以后修改此地址，需要相应更新证书、控制台跳转地址和客户端入口。
+本目录的 `router.example.json` 描述应用所需的两条映射。路由器 WAN 地址当前为静态配置；如果上级网络以后修改此地址，需要相应更新证书、控制台跳转地址和客户端入口。
 
 ```bash
 GOTOOLCHAIN=local .local/toolchains/go/bin/go run ./ops/minio-lan/container/verify_readonly.go
@@ -60,6 +53,5 @@ GOTOOLCHAIN=local .local/toolchains/go/bin/go run ./ops/minio-lan/container/veri
 开发验证：
 
 ```bash
-node --test ops/huawei-router/scripts/router.test.mjs
 go test -race ./ops/minio-lan/gateway
 ```

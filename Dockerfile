@@ -1,7 +1,7 @@
 FROM registry.cn-hangzhou.aliyuncs.com/migo-dl/node:24-alpine-pnpm-builder AS build
 
 ARG TARGETARCH
-ARG GO_DOWNLOAD_BASE=https://dl.google.com/go
+ARG GO_DOWNLOAD_BASE=https://mirrors.aliyun.com/golang
 RUN case "$TARGETARCH" in \
          amd64) checksum=6842c516ca66c89d648a7f1dbe28e28c47b61b59f8f06633eb2ceb1188e9251d ;; \
          arm64) checksum=38ac33b4cfa41e8a32132de7a87c6db49277ab5c0de1412512484db1ed77637e ;; \
@@ -36,7 +36,8 @@ ARG MINIO_BUILD_REVISION
 ARG MINIO_BUILD_COMMIT_TIME
 RUN --mount=type=cache,target=/go/pkg/mod \
     --mount=type=cache,target=/root/.cache/go-build \
-    test -n "$MINIO_BUILD_REVISION" && test -n "$MINIO_BUILD_COMMIT_TIME" \
+    export MINIO_BUILD_REVISION="${MINIO_BUILD_REVISION:-0000000000000000000000000000000000000000}" \
+    && export MINIO_BUILD_COMMIT_TIME="${MINIO_BUILD_COMMIT_TIME:-$(date -u +%Y-%m-%dT%H:%M:%SZ)}" \
     && ldflags=$(go run buildscripts/gen-ldflags.go) \
     && install -d /runtime/usr/local/bin /runtime/etc/ssl/certs /runtime/usr/share/zoneinfo/Asia \
     && go build -modfile .local/console-build.mod -mod=readonly -tags kqueue -trimpath \
@@ -50,8 +51,7 @@ RUN --mount=type=cache,target=/go/pkg/mod \
 FROM scratch
 
 ARG MINIO_BUILD_REVISION
-LABEL org.opencontainers.image.revision=$MINIO_BUILD_REVISION \
-      org.opencontainers.image.title=MinaIO \
+LABEL org.opencontainers.image.title=MinaIO \
       org.opencontainers.image.source=https://github.com/MigoXV/minaio
 COPY --from=build /runtime/ /
 

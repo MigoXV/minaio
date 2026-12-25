@@ -2,6 +2,14 @@
 
 MinaIO 是基于 MinIO 的 S3 兼容对象存储服务，提供内置 Web 控制台、存储桶和访问管理，以及图像、音频、视频、PDF 和文本对象预览。项目沿用 [GNU AGPL v3](LICENSE)。上游项目及其贡献者见 [MinIO 源码](https://github.com/minio/minio)和 [NOTICE](NOTICE)。
 
+## 构建镜像
+
+在仓库根目录手动指定镜像标签：
+
+```bash
+docker build -t registry.cn-hangzhou.aliyuncs.com/migo-dl/minaio:0.3.0a1 .
+```
+
 ## 从源码运行
 
 使用 Go 1.24.8。从 MinaIO 的提交检出源码后，在仓库根目录执行：

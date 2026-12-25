@@ -186,7 +186,7 @@ hotfix hotfix-push docker-hotfix docker-hotfix-push:
 	@exit 1
 
 docker: ## builds a MinaIO image from the working tree
-	@docker buildx build --file ops/minio-lan/container/Dockerfile \
+	@docker buildx build --file Dockerfile \
 		--platform "linux/$(GOARCH)" --load --provenance=false --sbom=false \
 		--build-arg "MINIO_BUILD_REVISION=$(REVISION)" \
 		--build-arg "MINIO_BUILD_COMMIT_TIME=$(shell git show -s --format=%cI $(REVISION))" \

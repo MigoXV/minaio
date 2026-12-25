@@ -120,7 +120,7 @@ CI=true node ../../console-tools/node_modules/@yarnpkg/cli-dist/bin/yarn.js test
 # 先用独立数据目录与合成账户在 19100/19101 验证：
 node console-custom/test-management.mjs http://127.0.0.1:19100 http://127.0.0.1:19101 .local/management-test/env
 # 验证后把测试容器停掉，再执行：
-bash ops/minio-lan/container/promote-candidate.sh registry.cn-hangzhou.aliyuncs.com/migo-dl/minaio:0.2.0a2-amd64
+bash ops/minio-lan/container/promote-candidate.sh registry.cn-hangzhou.aliyuncs.com/migo-dl/minaio:0.3.0a1-amd64
 ```
 
 将 `MINIO_PREVIOUS_CONSOLE_URL` 设为构建容器可达的控制台地址，可保留上一版静态资源供已打开的标签页加载。`promote-candidate.sh` 先记录只读 S3 清单，只停后端容器、保留网关 PID，再用新镜像启动同一数据挂载；健康、HTTPS 与清单校验失败时自动启动旧容器。旧镜像和停机容器保留，测试实例绝不能与生产共享数据。原 `console-custom/deploy.mjs` 面向旧的主机 systemd 部署，不应用于当前容器生产服务。

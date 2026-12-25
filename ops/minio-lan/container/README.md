@@ -1,32 +1,22 @@
 # MinaIO container builds and releases
 
-Build the production image from the current Git commit. Run these commands from the repository root.
+Build from the repository root and choose the tag yourself.
 
 ```bash
-revision=$(git rev-parse HEAD)
-image_id_file=$(mktemp)
-git archive "$revision" | docker buildx build \
-  --file ops/minio-lan/container/Dockerfile \
-  --platform linux/amd64 --load --provenance=false --sbom=false \
-  --build-arg "MINIO_BUILD_REVISION=$revision" \
-  --build-arg "MINIO_BUILD_COMMIT_TIME=$(git show -s --format=%cI "$revision")" \
-  --iidfile "$image_id_file" -
-short_revision=$(git rev-parse --short=12 "$revision")
-image="registry.cn-hangzhou.aliyuncs.com/migo-dl/minaio:candidate-${short_revision}-amd64"
-docker image tag "$(cat "$image_id_file")" "$image"
-rm "$image_id_file"
+docker build -t registry.cn-hangzhou.aliyuncs.com/migo-dl/minaio:0.3.0a1 .
 ```
+
+The default build uses the working tree, including uncommitted files. Git metadata is excluded from the build context, so the server reports the build time and an all-zero commit ID unless `MINIO_BUILD_REVISION` and `MINIO_BUILD_COMMIT_TIME` build arguments are supplied. The image tag does not set the server version.
 
 The Dockerfile compiles the Console and Go server using
 `registry.cn-hangzhou.aliyuncs.com/migo-dl/node:24-alpine-pnpm-builder`.
 It checks the Go 1.24.8 archive against the upstream SHA-256 and uses the Console's Yarn lockfile.
 The final `scratch` image starts `/usr/local/bin/minaio` and provides a `minio` compatibility link. It contains the statically linked binary, the builder's public CA bundle,
-Shanghai timezone data from Go, and a UID 1000 account. Git supplies the committed source, revision and date.
+Shanghai timezone data from Go, and a UID 1000 account. The build context supplies the source.
 Keep private runtime files and object data outside this development checkout.
 
 Tag each release manually under `registry.cn-hangzhou.aliyuncs.com/migo-dl/minaio`.
-The `-amd64` suffix identifies the platform. The build disables BuildKit provenance and SBOM
-attachments for registry compatibility. After isolated validation, publish with
+Choose a tag that identifies the target platform when needed. After isolated validation, publish with
 `docker push "$image"` and record the digest returned by the registry. Upgrade
 MinaIO by promoting a verified image. In-place server updates are disabled.
 
