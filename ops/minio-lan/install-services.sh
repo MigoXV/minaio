@@ -18,7 +18,7 @@ After=network-online.target
 
 [Service]
 WorkingDirectory=$repo
-EnvironmentFile=$repo/console-custom/browser.env
+EnvironmentFile=$repo/console/browser.env
 EnvironmentFile=$local_dir/minio.env
 ExecStart=$repo/.local/minaio server --address 127.0.0.1:19000 --console-address 127.0.0.1:19001 --certs-dir $local_dir/backend-certs $local_dir/data
 Restart=on-failure

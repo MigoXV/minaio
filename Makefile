@@ -177,9 +177,13 @@ verify-healing-inconsistent-versions: install-race ## verify resolving inconsist
 build-debugging:
 	@(env bash $(PWD)/docs/debugging/build.sh)
 
-build: checks build-debugging ## builds minaio in the repository root
+console-build:
+	@pnpm --dir console/web-app install --frozen-lockfile
+	@pnpm --dir console/web-app build
+
+build: checks build-debugging console-build ## builds minaio in the repository root
 	@echo "Building MinaIO binary to './minaio'"
-	@CGO_ENABLED=0 GOOS=$(GOOS) GOARCH=$(GOARCH) go build -tags kqueue -trimpath --ldflags "$(LDFLAGS)" -o $(PWD)/minaio
+	@CGO_ENABLED=0 GOOS=$(GOOS) GOARCH=$(GOARCH) go build -tags kqueue,consoleembed -trimpath --ldflags "$(LDFLAGS)" -o $(PWD)/minaio
 
 hotfix hotfix-push docker-hotfix docker-hotfix-push:
 	@echo "Build a MinaIO candidate with make docker. See ops/minio-lan/container/README.md." >&2
@@ -196,14 +200,14 @@ test-resiliency: build
 	@echo "Running resiliency tests"
 	@(DOCKER_COMPOSE_FILE=$(PWD)/docs/resiliency/docker-compose.yaml env bash $(PWD)/docs/resiliency/resiliency-tests.sh)
 
-install-race: checks build-debugging ## builds and installs MinaIO with the race detector
-	@GORACE=history_size=7 CGO_ENABLED=1 go build -tags kqueue,dev -race -trimpath --ldflags "$(LDFLAGS)" -o $(PWD)/minaio
+install-race: checks build-debugging console-build ## builds and installs MinaIO with the race detector
+	@GORACE=history_size=7 CGO_ENABLED=1 go build -tags kqueue,dev,consoleembed -race -trimpath --ldflags "$(LDFLAGS)" -o $(PWD)/minaio
 	@$(MAKE) install-binary
 
 install: build ## installs MinaIO in the Go binary directory
 	@$(MAKE) install-binary
 
-.PHONY: install-binary hotfix hotfix-push docker-hotfix docker-hotfix-push
+.PHONY: console-build install-binary hotfix hotfix-push docker-hotfix docker-hotfix-push
 install-binary:
 	@mkdir -p "$(BIN_DIR)"
 	@install -m 0755 "$(PWD)/minaio" "$(BIN_DIR)/minaio"

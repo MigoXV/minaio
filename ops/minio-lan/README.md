@@ -2,7 +2,7 @@
 
 本目录保存开发构建、容器镜像定义、HTTPS 网关源码和验证工具。生产 MinIO 由固定镜像运行；生产数据、凭据、配置、镜像归档及网关运行文件均位于仓库外的 `~/.local/share/minio-prod/`。本仓库不再是生产服务的运行目录。镜像切换与回退约定见 [`container/README.md`](container/README.md)。路由器管理工具由本机独立维护。
 
-控制台包含音频波形播放器及按需展开的频谱图，实现与前端构建说明见 [`console-custom`](../../console-custom/README.md)。
+控制台包含音频波形播放器及按需展开的频谱图，实现与前端构建说明见 [`console`](../../console/README.md)。
 
 开发测试的真实地址、口令和数据须放在被 Git 忽略的 `.local/` 目录；生产运行资料保存在上述仓库外目录。模板只含占位符。迁移前的部署记录仍见 [本地部署结果](.local/RESULTS.md)。
 
@@ -17,7 +17,7 @@
 
 当前目标是上级内网访问。网关拒绝配置公网来源网段，因此这套部署不能直接用于向公网提供服务。
 
-## 开发构建与生产镜像
+## 本地候选构建与生产镜像
 
 从现有仓库构建，不拉取、初始化或覆盖源仓库：
 
@@ -25,7 +25,7 @@
 bash ops/minio-lan/build.sh
 ```
 
-优先使用仓库本地 `.local/toolchains/go/bin/go`，也可设置 `MINIO_GO` 指向已安装的 Go。当前源代码指定 Go 1.24.8；构建先编译定制前端，再使用仓库已有的版本元数据生成器和 `kqueue` 标签。根 `go.mod/go.sum` 保持不变，本地临时模块文件替换 Console 以嵌入新界面。需要 Node.js 22 和可访问依赖源的网络；Yarn 版本由脚本固定。服务端产物为仓库根目录的 `.local/minaio`，摘要写入 `.local/build.sha256`。
+优先使用仓库本地 `.local/toolchains/go/bin/go`，也可设置 `MINIO_GO` 指向已安装的 Go。当前源代码指定 Go 1.24.8；构建先编译定制前端，再使用仓库已有的版本元数据生成器和 `kqueue,consoleembed` 标签。需要 Node.js 24、pnpm 10.33.0 和可访问依赖源的网络。日常开发使用[原生命令](../../README.md#开发环境)。服务端产物为仓库根目录的 `.local/minaio`，摘要写入 `.local/build.sha256`。
 
 开发测试可将三个模板 `minio.env.example`、`gateway.example.json`、`router.example.json` 复制到本目录 `.local/` 并填写占位符。不要运行 `install-services.sh` 来更新已容器化的生产实例；它只描述旧的主机进程部署方式。私密目录权限为 `0700`，配置文件权限为 `0600`。
 

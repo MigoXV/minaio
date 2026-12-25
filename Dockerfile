@@ -14,21 +14,25 @@ RUN case "$TARGETARCH" in \
 
 ARG GOPROXY=https://proxy.golang.org,direct
 ENV PATH=/usr/local/go/bin:$PATH \
-    MINIO_GO=/usr/local/go/bin/go \
     GOTOOLCHAIN=local \
     GOPATH=/go \
     CGO_ENABLED=0
 
 WORKDIR /src
-COPY go.mod go.sum ./
-COPY console-custom/ console-custom/
-RUN --mount=type=cache,target=/go/pkg/mod \
-    --mount=type=cache,target=/root/.yarn/berry/cache \
-    bash console-custom/build.sh
+COPY console/web-app/package.json console/web-app/pnpm-lock.yaml console/web-app/.npmrc console/web-app/
+COPY console/web-app/patches/ console/web-app/patches/
+WORKDIR /src/console/web-app
+RUN --mount=type=cache,target=/pnpm/store \
+    pnpm install --frozen-lockfile --store-dir /pnpm/store
+
+COPY console/web-app/ ./
+RUN pnpm build
+WORKDIR /src
 
 ARG MINIO_PREVIOUS_CONSOLE_URL
+COPY console/preserve-assets.mjs console/preserve-assets.mjs
 RUN if [ -n "$MINIO_PREVIOUS_CONSOLE_URL" ]; then \
-      node console-custom/preserve-assets.mjs "$MINIO_PREVIOUS_CONSOLE_URL"; \
+      node console/preserve-assets.mjs "$MINIO_PREVIOUS_CONSOLE_URL"; \
     fi
 
 COPY . .
@@ -40,7 +44,7 @@ RUN --mount=type=cache,target=/go/pkg/mod \
     && export MINIO_BUILD_COMMIT_TIME="${MINIO_BUILD_COMMIT_TIME:-$(date -u +%Y-%m-%dT%H:%M:%SZ)}" \
     && ldflags=$(go run buildscripts/gen-ldflags.go) \
     && install -d /runtime/usr/local/bin /runtime/etc/ssl/certs /runtime/usr/share/zoneinfo/Asia \
-    && go build -modfile .local/console-build.mod -mod=readonly -tags kqueue -trimpath \
+    && go build -mod=readonly -tags kqueue,consoleembed -trimpath \
          -ldflags "$ldflags" -o /runtime/usr/local/bin/minaio . \
     && ln -s minaio /runtime/usr/local/bin/minio \
     && install -m 0644 /etc/ssl/certs/ca-certificates.crt /runtime/etc/ssl/certs/ca-certificates.crt \

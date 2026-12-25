@@ -22,3 +22,11 @@ docs/debugging/healing-bin/healing-bin
 docs/debugging/inspect/inspect
 docs/debugging/pprofgoparser/pprofgoparser
 docs/debugging/reorder-disks/reorder-disks
+
+**/node_modules
+console/web-app/build
+console/web-app/.pnpm-store
+console/web-app/.env*.local
+console/web-app/coverage
+console/web-app/test-results
+console/web-app/playwright-report

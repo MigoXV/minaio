@@ -22,7 +22,7 @@ import (
 	"net/http"
 
 	xhttp "github.com/MigoXV/minaio/internal/http"
-	consoleapi "github.com/minio/console/api"
+	consoleapi "github.com/MigoXV/minaio/console/api"
 	"github.com/minio/mux"
 	"github.com/minio/pkg/v3/wildcard"
 	"github.com/rs/cors"
