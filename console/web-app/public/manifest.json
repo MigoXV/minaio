@@ -1,0 +1,16 @@
+{
+  "name": "MinaIO Console",
+  "icons": [
+    {
+      "src": "brand/favicon-vallum.svg",
+      "sizes": "any",
+      "type": "image/svg+xml"
+    },
+    {
+      "src": "brand/favicon-abyssus.svg",
+      "sizes": "any",
+      "type": "image/svg+xml"
+    }
+  ],
+  "short_name": "MinaIO"
+}

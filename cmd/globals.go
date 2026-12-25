@@ -32,7 +32,7 @@ import (
 	"github.com/MigoXV/minaio/internal/grid"
 	"github.com/MigoXV/minaio/internal/handlers"
 	"github.com/MigoXV/minaio/internal/kms"
-	consoleapi "github.com/minio/console/api"
+	consoleapi "github.com/MigoXV/minaio/console/api"
 	"github.com/minio/dnscache"
 	"github.com/minio/madmin-go/v3"
 	"github.com/minio/minio-go/v7"
